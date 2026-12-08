@@ -4,7 +4,7 @@
  * Spawns an isolated `executor serve` instance on loopback, bundles and deploys
  * `@sibylline-labs/agent-bus-executor-app` (server bundle + SQLite migration + React 19 UI)
  * into real `workerd`, and invokes its MCP tools end to end against loopback Executor MCP
- * and Olympus Bus endpoints.
+ * and Olympus Bus endpoints, including proving SQLite config persists across a fresh redeploy.
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -137,6 +137,61 @@ async function waitForExecutorReady(mcpUrl: string, apiKey: string | undefined, 
   throw new Error(`executor serve did not become ready within ${timeoutMs}ms: ${lastError}`);
 }
 
+async function buildDeployFiles(
+  scratchDir: string,
+  tag: string,
+  initialConfigSource: string,
+): Promise<{ path: string; content: string }[]> {
+  const entryShim = join(scratchDir, `app-entry-${tag}.ts`);
+  writeFileSync(
+    entryShim,
+    `import { createAgentBusExecutorApp } from ${JSON.stringify(join(REPO_ROOT, "packages/executor-app/src/index.ts"))};\n` +
+      `export default createAgentBusExecutorApp(${initialConfigSource});\n`,
+    "utf8",
+  );
+  const built = await Bun.build({
+    entrypoints: [entryShim],
+    target: "browser",
+    format: "esm",
+    external: ["apps", "apps/*"],
+  });
+  if (!built.success) {
+    throw new Error(`Bun.build failed: ${built.logs.map((l) => l.message).join("; ")}`);
+  }
+  const bundledIndex = await built.outputs[0]!.text();
+  const appDir = join(REPO_ROOT, "packages/executor-app");
+  return [
+    {
+      path: "package.json",
+      content: JSON.stringify(
+        {
+          name: "agent-bus-executor-app",
+          version: "0.1.0",
+          type: "module",
+          dependencies: {
+            apps: "0.0.1-beta.143",
+            react: "19.3.1",
+            "react-dom": "19.3.1",
+          },
+        },
+        null,
+        2,
+      ),
+    },
+    { path: "index.ts", content: bundledIndex },
+    { path: "src/schema.ts", content: readFileSync(join(appDir, "src/schema.ts"), "utf8") },
+    { path: "migrations/0001_agent_bus.sql", content: readFileSync(join(appDir, "migrations/0001_agent_bus.sql"), "utf8") },
+    {
+      path: "migrations/0002_event_route_arguments.sql",
+      content: readFileSync(join(appDir, "migrations/0002_event_route_arguments.sql"), "utf8"),
+    },
+    { path: "ui/index.html", content: readFileSync(join(appDir, "ui/index.html"), "utf8") },
+    { path: "ui/main.tsx", content: readFileSync(join(appDir, "ui/main.tsx"), "utf8") },
+    { path: "ui/style.css", content: readFileSync(join(appDir, "ui/style.css"), "utf8") },
+    { path: "ui/assets.d.ts", content: readFileSync(join(appDir, "ui/assets.d.ts"), "utf8") },
+  ];
+}
+
 describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-executor-app)", () => {
   const scratchDir = join(REPO_ROOT, "data/scratch", `executor-runtime-e2e-${randomHex(6)}`);
   const WEBHOOK_SECRET = generateWebhookSecret();
@@ -148,6 +203,7 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
   let mcpUrl = "";
   let mcpSessionId = "";
   let apiKey: string | undefined;
+  let appId = "";
   let appSlug = "";
   let nextRpcId = 10;
   let subSeq = 0;
@@ -240,62 +296,15 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
     mcpUrl = `http://127.0.0.1:${port}/mcp`;
     mcpSessionId = await waitForExecutorReady(mcpUrl, apiKey);
 
-    // 3. Bundle @sibylline-labs/agent-bus-executor-app for workerd
-    const entryShim = join(scratchDir, "app-entry.ts");
-    writeFileSync(
-      entryShim,
-      `import { createAgentBusExecutorApp } from ${JSON.stringify(join(REPO_ROOT, "packages/executor-app/src/index.ts"))};\n` +
-        `export default createAgentBusExecutorApp({\n` +
-        `  olympusUrl: ${JSON.stringify(upstreamUrl)},\n` +
-        `  olympusToken: ${JSON.stringify(OLYMPUS_TOKEN)},\n` +
-        `  executorMcpUrl: ${JSON.stringify(`${upstreamUrl}/mcp`)},\n` +
-        `  webhookUrl: ${JSON.stringify(`${upstreamUrl}/v1/webhooks/executor/01J00000000000000000000001/${"E".repeat(43)}`)},\n` +
-        `  webhookSecret: ${JSON.stringify(WEBHOOK_SECRET)},\n` +
-        `  allowInsecureHttp: true,\n` +
-        `});\n`,
-      "utf8",
+    // 3. Bundle & deploy initial app without webhookUrl in initialConfig
+    const deployFiles = await buildDeployFiles(
+      scratchDir,
+      "v1",
+      JSON.stringify({
+        olympusToken: OLYMPUS_TOKEN,
+        webhookSecret: WEBHOOK_SECRET,
+      }),
     );
-    const built = await Bun.build({
-      entrypoints: [entryShim],
-      target: "browser",
-      format: "esm",
-      external: ["apps", "apps/*"],
-    });
-    if (!built.success) {
-      throw new Error(`Bun.build failed: ${built.logs.map((l) => l.message).join("; ")}`);
-    }
-    const bundledIndex = await built.outputs[0]!.text();
-    const appDir = join(REPO_ROOT, "packages/executor-app");
-    const deployFiles = [
-      {
-        path: "package.json",
-        content: JSON.stringify(
-          {
-            name: "agent-bus-executor-app",
-            version: "0.1.0",
-            type: "module",
-            dependencies: {
-              apps: "0.0.1-beta.143",
-              react: "19.3.1",
-              "react-dom": "19.3.1",
-            },
-          },
-          null,
-          2,
-        ),
-      },
-      { path: "index.ts", content: bundledIndex },
-      { path: "src/schema.ts", content: readFileSync(join(appDir, "src/schema.ts"), "utf8") },
-      { path: "migrations/0001_agent_bus.sql", content: readFileSync(join(appDir, "migrations/0001_agent_bus.sql"), "utf8") },
-      {
-        path: "migrations/0002_event_route_arguments.sql",
-        content: readFileSync(join(appDir, "migrations/0002_event_route_arguments.sql"), "utf8"),
-      },
-      { path: "ui/index.html", content: readFileSync(join(appDir, "ui/index.html"), "utf8") },
-      { path: "ui/main.tsx", content: readFileSync(join(appDir, "ui/main.tsx"), "utf8") },
-      { path: "ui/style.css", content: readFileSync(join(appDir, "ui/style.css"), "utf8") },
-      { path: "ui/assets.d.ts", content: readFileSync(join(appDir, "ui/assets.d.ts"), "utf8") },
-    ];
 
     const created = await callExecutorTool(
       mcpUrl,
@@ -307,6 +316,7 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
     );
     if (!created.ok) throw new Error(`appManagement.create failed: ${JSON.stringify(created.error)}`);
     const createdObj = created.value as { id: string; slug: string };
+    appId = createdObj.id;
     appSlug = createdObj.slug;
 
     const deployed = await callExecutorTool(
@@ -314,7 +324,7 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
       apiKey,
       mcpSessionId,
       "tools.executor.appManagement.deploy",
-      { path: { app: createdObj.id }, body: { files: deployFiles } },
+      { path: { app: appId }, body: { files: deployFiles } },
       nextRpcId++,
     );
     if (!deployed.ok) throw new Error(`appManagement.deploy failed: ${JSON.stringify(deployed.error)}`);
@@ -329,11 +339,66 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
     if (existsSync(scratchDir)) rmSync(scratchDir, { recursive: true, force: true });
   });
 
-  // admits: integration: proves @sibylline-labs/agent-bus-executor-app deploys cleanly into real Cloudflare workerd inside `executor serve` and executes SQLite-backed routes, wakes, and webhook verification.
-  it("executes deployed Agent Bus tools inside real local executor serve workerd runtime", async () => {
+  // admits: integration: proves @sibylline-labs/agent-bus-executor-app (with defineProvider .many() app account) deploys cleanly into real Cloudflare workerd inside `executor serve`, persists non-secret config in SQLite across a fresh redeploy/isolate recycle without epoch-0 timestamps, and executes routes, wakes, and webhook verification.
+  it("executes deployed Agent Bus tools inside real local executor serve workerd runtime and preserves SQLite config across redeploy", async () => {
+    const webhookUrl = `${upstreamUrl}/v1/webhooks/executor/01J00000000000000000000001/${"E".repeat(43)}`;
+
+    // 1. Persist non-secret config in SQLite via config.configure (zero secret tool args)
+    const configured = await callExecutorTool(
+      mcpUrl,
+      apiKey,
+      mcpSessionId,
+      `tools.${appSlug}.config.configure`,
+      {
+        olympusUrl: upstreamUrl,
+        executorMcpUrl: `${upstreamUrl}/mcp`,
+        webhookUrl,
+        allowInsecureHttp: true,
+      },
+      nextRpcId++,
+    );
+    expect(configured.ok).toBe(true);
+    const configuredVal = configured.value as { updatedAt: string; webhookUrl?: string; olympusUrl: string };
+    expect(configuredVal).toMatchObject({
+      olympusUrl: upstreamUrl,
+      executorMcpUrl: `${upstreamUrl}/mcp`,
+      webhookUrl,
+      allowInsecureHttp: true,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+    });
+    expect(configuredVal.updatedAt).not.toBe("1970-01-01T00:00:00.000Z");
+
+    // 2. Redeploy a fresh workerd isolate without URLs in initialConfig -> proves SQLite hydration survives isolate recycling
+    const v2Files = await buildDeployFiles(
+      scratchDir,
+      "v2",
+      JSON.stringify({
+        olympusToken: OLYMPUS_TOKEN,
+        webhookSecret: WEBHOOK_SECRET,
+      }),
+    );
+    const redeployed = await callExecutorTool(
+      mcpUrl,
+      apiKey,
+      mcpSessionId,
+      "tools.executor.appManagement.deploy",
+      { path: { app: appId }, body: { files: v2Files } },
+      nextRpcId++,
+    );
+    if (!redeployed.ok) throw new Error(`v2 redeploy failed: ${JSON.stringify(redeployed.error)}`);
+
     const cfg = await callExecutorTool(mcpUrl, apiKey, mcpSessionId, `tools.${appSlug}.config.get`, {}, nextRpcId++);
     expect(cfg.ok).toBe(true);
-    expect(cfg.value).toMatchObject({ olympusUrl: upstreamUrl, hasOlympusToken: true, hasWebhookSecret: true });
+    expect(cfg.value).toMatchObject({
+      olympusUrl: upstreamUrl,
+      executorMcpUrl: `${upstreamUrl}/mcp`,
+      webhookUrl,
+      allowInsecureHttp: true,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      updatedAt: configuredVal.updatedAt,
+    });
 
     const sub = await callExecutorTool(
       mcpUrl,
@@ -352,6 +417,7 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
       routeKey: "tracker:issue.opened",
       eventName: "executor.app_event",
       arguments: { app: "tracker", event: "issue.opened" },
+      webhookUrl,
       status: "active",
       subscriptionId: "evs_wd_1",
     });
@@ -425,5 +491,5 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
     );
     expect(deliveries.ok).toBe(true);
     expect((deliveries.value as unknown[]).length).toBeGreaterThanOrEqual(2);
-  }, 30_000);
+  }, 45_000);
 });

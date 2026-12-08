@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AppSqlStorage, SqlValue } from "apps/contracts";
-import { createAppHandler, hostContext } from "apps/host";
+import { createAppHandler, hostContext, type ResolvedAccountsInput } from "apps/host";
 import { generateWebhookSecret, signStandardWebhook } from "@sibylline-labs/agent-bus/core";
 import { createAgentBusExecutorApp } from "@sibylline-labs/agent-bus-executor-app";
 
@@ -71,13 +71,114 @@ const APP_FILES = [
   { path: "migrations/0002_event_route_arguments.sql", content: MIGRATION_0002_SQL },
 ] as const;
 
-async function invokeTool(
+const EMPTY_ACCOUNTS: ResolvedAccountsInput = { app: { agentBus: [] }, user: {} };
+
+async function runMigrate(handler: ReturnType<typeof createAppHandler>, storage: AppSqlStorage): Promise<void> {
+  const res = await handler(
+    new Request("http://host/dispatch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "migrate" }),
+    }),
+    { ...hostContext(EMPTY_ACCOUNTS), storage, files: APP_FILES },
+  );
+  if (!res.ok) {
+    throw new Error(`migrate failed (HTTP ${res.status}): ${await res.text()}`);
+  }
+}
+
+async function readRequirements(handler: ReturnType<typeof createAppHandler>): Promise<{
+  readonly accounts: {
+    readonly app: {
+      readonly agentBus: {
+        readonly cardinality: string;
+        readonly definition: {
+          readonly name: string;
+          readonly hosts?: readonly string[];
+          readonly auth: {
+            readonly credentials: {
+              readonly type: string;
+              readonly label: string;
+              readonly plain?: readonly string[];
+              readonly raw?: readonly string[];
+              readonly fields: Record<string, unknown>;
+            };
+          };
+        };
+      };
+    };
+  };
+}> {
+  const res = await handler(
+    new Request("http://host/dispatch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "requirements" }),
+    }),
+    { ...hostContext(EMPTY_ACCOUNTS), files: APP_FILES },
+  );
+  const body = (await res.json()) as HostCallResponse;
+  if (!res.ok || !body.ok) {
+    throw new Error(`requirements failed (HTTP ${res.status}): ${JSON.stringify(body)}`);
+  }
+  return body.value as ReturnType<typeof readRequirements> extends Promise<infer T> ? T : never;
+}
+
+async function readToolCatalog(
+  handler: ReturnType<typeof createAppHandler>,
+  accounts: ResolvedAccountsInput = EMPTY_ACCOUNTS,
+): Promise<readonly { readonly name: string; readonly inputSchema?: { readonly properties?: Record<string, unknown> } }[]> {
+  const res = await handler(
+    new Request("http://host/dispatch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ operation: "inspect" }),
+    }),
+    { ...hostContext(accounts), files: APP_FILES },
+  );
+  const body = (await res.json()) as HostCallResponse;
+  if (!res.ok || !body.ok) {
+    throw new Error(`tools listing failed (HTTP ${res.status}): ${JSON.stringify(body)}`);
+  }
+  const value = body.value as { readonly tools?: readonly { readonly name: string; readonly inputSchema?: { readonly properties?: Record<string, unknown> } }[] };
+  return value.tools ?? [];
+}
+
+function makeLinkedAccounts(
+  providerDefinition: Record<string, unknown>,
+  fields: {
+    readonly olympusToken?: string;
+    readonly webhookSecret?: string;
+    readonly executorToken?: string;
+    readonly olympusUrl?: string;
+    readonly executorMcpUrl?: string;
+    readonly webhookUrl?: string;
+  },
+  id = "acc_agent_bus_1",
+): ResolvedAccountsInput {
+  return {
+    app: {
+      agentBus: [
+        {
+          id,
+          provider: providerDefinition as never,
+          method: "credentials",
+          fields,
+        },
+      ],
+    },
+    user: {},
+  };
+}
+
+async function invokeToolRaw(
   handler: ReturnType<typeof createAppHandler>,
   storage: AppSqlStorage,
   tool: string,
   input: Record<string, unknown>,
-): Promise<HostCallResponse> {
-  const ctx = { ...hostContext({ app: {}, user: {} }), storage, files: APP_FILES };
+  accounts: ResolvedAccountsInput = EMPTY_ACCOUNTS,
+): Promise<{ readonly status: number; readonly body: HostCallResponse }> {
+  const ctx = { ...hostContext(accounts), storage, files: APP_FILES };
   const req = new Request("http://host/dispatch", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -85,8 +186,19 @@ async function invokeTool(
   });
   const res = await handler(req, ctx);
   const body = (await res.json()) as HostCallResponse;
-  if (!res.ok || !body.ok) {
-    throw new Error(`Tool ${tool} failed (HTTP ${res.status}): ${JSON.stringify(body)}`);
+  return { status: res.status, body };
+}
+
+async function invokeTool(
+  handler: ReturnType<typeof createAppHandler>,
+  storage: AppSqlStorage,
+  tool: string,
+  input: Record<string, unknown>,
+  accounts: ResolvedAccountsInput = EMPTY_ACCOUNTS,
+): Promise<HostCallResponse> {
+  const { status, body } = await invokeToolRaw(handler, storage, tool, input, accounts);
+  if (status < 200 || status >= 300 || !body.ok) {
+    throw new Error(`Tool ${tool} failed (HTTP ${status}): ${JSON.stringify(body)}`);
   }
   return body;
 }
@@ -97,7 +209,8 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
   let subCounter = 0;
   let nextPublishStatus = 202;
   const publishedBodies: unknown[] = [];
-  const mcpCalls: { method: string; params: Record<string, unknown> }[] = [];
+  const publishedAuthHeaders: (string | null)[] = [];
+  const mcpCalls: { method: string; auth: string | null; params: Record<string, unknown> }[] = [];
 
   beforeAll(() => {
     server = Bun.serve({
@@ -113,7 +226,7 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
           expect((body.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"]).toBe(
             "2026-07-28",
           );
-          mcpCalls.push({ method: body.method, params: body.params ?? {} });
+          mcpCalls.push({ method: body.method, auth: req.headers.get("authorization"), params: body.params ?? {} });
 
           if (body.method === "events/subscribe") {
             const p = body.params as {
@@ -151,6 +264,7 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
           }
         }
         if (url.pathname === "/v1/bus/publish" && req.method === "POST") {
+          publishedAuthHeaders.push(req.headers.get("authorization"));
           publishedBodies.push(await req.json());
           return Response.json({ ok: nextPublishStatus < 300 }, { status: nextPublishStatus });
         }
@@ -164,60 +278,118 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     server.stop(true);
   });
 
-  // admits: integration: exercises @sibylline-labs/agent-bus-executor-app through the real apps/host dispatcher, verifying schema decode/encode, non-secret SQLite persistence, make-before-break renewal, standing-gated wakes, and emitted MCP Events.
+  // admits: integration: exercises @sibylline-labs/agent-bus-executor-app through the real apps/host dispatcher with linked app.accounts.agentBus credentials, verifying provider exposure metadata, secret-free tool schemas, non-secret SQLite persistence, make-before-break renewal, standing-gated wakes, and emitted MCP Events.
   it("runs config, route subscribe/renew/unsubscribe, wake/context publish, and webhook verify without persisting secrets to SQLite", async () => {
+    publishedBodies.length = 0;
+    publishedAuthHeaders.length = 0;
+    mcpCalls.length = 0;
+    subCounter = 0;
+
     const db = new Database(":memory:");
     const storage = createSqliteStorage(db);
     const secret = generateWebhookSecret();
-    const token = ["sib", "executorapptoken1234"].join("_");
+    const olympusToken = ["sib", "executorapptoken1234"].join("_");
+    const executorToken = ["exc", "mcptoken1234567890"].join("_");
     let nowMs = Date.parse("2026-12-08T00:00:00.000Z");
 
-    const defaultApp = createAgentBusExecutorApp();
-    const defaultCfg = await invokeTool(createAppHandler(defaultApp), createSqliteStorage(new Database(":memory:")), "config.get", {});
-    expect(defaultCfg.value).toMatchObject({ executorMcpUrl: "https://mcp.executor.sh/mcp" });
-
-    const app = createAgentBusExecutorApp({
-      olympusUrl: baseUrl,
-      executorMcpUrl: `${baseUrl}/mcp`,
-      allowInsecureHttp: true,
-      now: () => nowMs,
+    const defaultDb = new Database(":memory:");
+    const defaultStorage = createSqliteStorage(defaultDb);
+    const defaultHandler = createAppHandler(createAgentBusExecutorApp());
+    await runMigrate(defaultHandler, defaultStorage);
+    const defaultCfg = await invokeTool(defaultHandler, defaultStorage, "config.get", {});
+    expect(defaultCfg.value).toMatchObject({
+      olympusUrl: "https://api.sibylline.group",
+      executorMcpUrl: "https://mcp.executor.sh/mcp",
+      hasOlympusToken: false,
+      hasWebhookSecret: false,
+      hasExecutorToken: false,
     });
+    defaultDb.close();
+
+    const app = createAgentBusExecutorApp({ now: () => nowMs });
     const handler = createAppHandler(app);
-    const migRes = await handler(
-      new Request("http://host/dispatch", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ operation: "migrate" }),
-      }),
-      { ...hostContext({ app: {}, user: {} }), storage, files: APP_FILES },
-    );
-    expect(migRes.ok).toBe(true);
+    await runMigrate(handler, storage);
+
+    // Assert Executor defineProvider app account contract (hosts, plain, raw, .many())
+    const reqs = await readRequirements(handler);
+    expect(reqs.accounts.app.agentBus.cardinality).toBe("many");
+    expect(reqs.accounts.app.agentBus.definition.name).toBe("Agent Bus");
+    expect(reqs.accounts.app.agentBus.definition.hosts).toEqual(["api.sibylline.group", "mcp.executor.sh"]);
+    expect(reqs.accounts.app.agentBus.definition.auth.credentials.plain).toEqual([
+      "executorMcpUrl",
+      "olympusUrl",
+      "webhookUrl",
+    ]);
+    expect(reqs.accounts.app.agentBus.definition.auth.credentials.raw).toEqual(["webhookSecret"]);
+
+    // Assert zero secret fields in tool input schemas
+    const tools = await readToolCatalog(handler);
+    const configureProps = Object.keys(tools.find((t) => t.name === "config.configure")?.inputSchema?.properties ?? {});
+    expect(configureProps.sort()).toEqual(["allowInsecureHttp", "executorMcpUrl", "olympusUrl", "webhookUrl"]);
+    const subscribeProps = Object.keys(tools.find((t) => t.name === "routes.subscribe")?.inputSchema?.properties ?? {});
+    expect(subscribeProps).not.toContain("webhookSecret");
+    const verifyProps = Object.keys(tools.find((t) => t.name === "webhooks.verify")?.inputSchema?.properties ?? {});
+    expect(verifyProps).not.toContain("secret");
+
+    const linkedAccounts = makeLinkedAccounts(reqs.accounts.app.agentBus.definition, {
+      olympusToken,
+      webhookSecret: secret,
+      executorToken,
+    });
 
     const webhookUrl = `${baseUrl}/v1/webhooks/executor/01J00000000000000000000001/tok`;
-    const cfgRes = await invokeTool(handler, storage, "config.configure", {
+    const cfgRes = await invokeTool(
+      handler,
+      storage,
+      "config.configure",
+      {
+        olympusUrl: baseUrl,
+        executorMcpUrl: `${baseUrl}/mcp`,
+        webhookUrl,
+        allowInsecureHttp: true,
+      },
+      linkedAccounts,
+    );
+    expect(cfgRes.value).toMatchObject({
       olympusUrl: baseUrl,
-      olympusToken: token,
       executorMcpUrl: `${baseUrl}/mcp`,
       webhookUrl,
-      webhookSecret: secret,
       allowInsecureHttp: true,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      hasExecutorToken: true,
+      updatedAt: "2026-12-08T00:00:00.000Z",
     });
-    expect(cfgRes.value).toMatchObject({ hasOlympusToken: true, hasWebhookSecret: true });
-    const readCfg = await invokeTool(handler, storage, "config.get", {});
-    expect(readCfg.value).toMatchObject({ olympusUrl: baseUrl, hasWebhookSecret: true });
+
+    const readCfg = await invokeTool(handler, storage, "config.get", {}, linkedAccounts);
+    expect(readCfg.value).toMatchObject({
+      olympusUrl: baseUrl,
+      webhookUrl,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      hasExecutorToken: true,
+      updatedAt: "2026-12-08T00:00:00.000Z",
+    });
 
     // Confirm SQLite contains ZERO secrets!
     const rawConfigRow = JSON.stringify(db.query("SELECT * FROM bus_config").all());
-    expect(rawConfigRow).not.toContain(token);
+    expect(rawConfigRow).not.toContain(olympusToken);
     expect(rawConfigRow).not.toContain(secret);
+    expect(rawConfigRow).not.toContain(executorToken);
 
     // Subscribe with arguments + list + declared event emission
-    const subRes = await invokeTool(handler, storage, "routes.subscribe", {
-      eventName: "executor.app_event",
-      routeKey: "tracker:issue.opened",
-      arguments: { app: "tracker", event: "issue.opened" },
-      ttlMs: 86_400_000,
-    });
+    const subRes = await invokeTool(
+      handler,
+      storage,
+      "routes.subscribe",
+      {
+        eventName: "executor.app_event",
+        routeKey: "tracker:issue.opened",
+        arguments: { app: "tracker", event: "issue.opened" },
+        ttlMs: 86_400_000,
+      },
+      linkedAccounts,
+    );
     expect(subRes.value).toMatchObject({
       routeKey: "tracker:issue.opened",
       eventName: "executor.app_event",
@@ -226,13 +398,15 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
       status: "active",
     });
     expect(subRes.events?.some((e) => e.name === "route.updated")).toBe(true);
-    const listRes = await invokeTool(handler, storage, "routes.list", { limit: 10 });
+    expect(mcpCalls.at(-1)?.auth).toBe(`Bearer ${executorToken}`);
+
+    const listRes = await invokeTool(handler, storage, "routes.list", { limit: 10 }, linkedAccounts);
     expect(listRes.value as unknown[]).toHaveLength(1);
     expect((listRes.value as { arguments?: unknown }[])[0]?.arguments).toEqual({ app: "tracker", event: "issue.opened" });
 
     // Advance clock past refreshBefore -> renewDue preserves arguments and refreshes route
     nowMs = Date.parse("2026-12-14T12:00:00.000Z");
-    const renewed = await invokeTool(handler, storage, "routes.renewDue", { force: false });
+    const renewed = await invokeTool(handler, storage, "routes.renewDue", { force: false }, linkedAccounts);
     expect(renewed.value).toMatchObject({
       checked: 1,
       failed: [],
@@ -243,33 +417,52 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     });
 
     // Standing-gated wake & passive context
-    const wakeRes = await invokeTool(handler, storage, "channel.sendWake", {
-      to: "session:ses_local_1",
-      body: "Issue opened on tracker",
-      kind: "agent.steer",
-      delivery: "steer",
-    });
+    const wakeRes = await invokeTool(
+      handler,
+      storage,
+      "channel.sendWake",
+      {
+        to: "session:ses_local_1",
+        body: "Issue opened on tracker",
+        kind: "agent.steer",
+        delivery: "steer",
+      },
+      linkedAccounts,
+    );
     expect(wakeRes.value).toMatchObject({ status: "delivered", httpStatus: 202 });
     expect(wakeRes.events?.some((e) => e.name === "wake.sent")).toBe(true);
+    expect(publishedAuthHeaders.at(-1)).toBe(`Bearer ${olympusToken}`);
 
     // Failed wake still writes audit row with status=failed
     nextPublishStatus = 403;
-    const failedWake = await invokeTool(handler, storage, "channel.sendWake", {
-      to: "agent:planner",
-      body: "Blocked wake",
-      kind: "agent.nudge",
-      delivery: "queue",
-    });
+    const failedWake = await invokeTool(
+      handler,
+      storage,
+      "channel.sendWake",
+      {
+        to: "agent:planner",
+        body: "Blocked wake",
+        kind: "agent.nudge",
+        delivery: "queue",
+      },
+      linkedAccounts,
+    );
     expect(failedWake.value).toMatchObject({ status: "failed", httpStatus: 403 });
     nextPublishStatus = 202;
 
-    const ctxNotice = await invokeTool(handler, storage, "channel.postContext", {
-      to: "repo:acme/web",
-      body: "Build recovered",
-    });
+    const ctxNotice = await invokeTool(
+      handler,
+      storage,
+      "channel.postContext",
+      {
+        to: "repo:acme/web",
+        body: "Build recovered",
+      },
+      linkedAccounts,
+    );
     expect(ctxNotice.value).toMatchObject({ status: "delivered" });
 
-    // Verify signed Standard Webhooks delivery
+    // Verify signed Standard Webhooks delivery using linked account webhookSecret
     const tsSec = Math.floor(nowMs / 1000);
     const rawBody = JSON.stringify({
       name: "tracker.issue.opened",
@@ -278,19 +471,32 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
       data: { secretText: "never copied" },
     });
     const sig = await signStandardWebhook(secret, "msg_v1", tsSec, rawBody);
-    const ver = await invokeTool(handler, storage, "webhooks.verify", {
-      webhookId: "msg_v1",
-      webhookTimestamp: String(tsSec),
-      webhookSignature: sig,
-      rawBody,
-    });
+    const ver = await invokeTool(
+      handler,
+      storage,
+      "webhooks.verify",
+      {
+        webhookId: "msg_v1",
+        webhookTimestamp: String(tsSec),
+        webhookSignature: sig,
+        rawBody,
+      },
+      linkedAccounts,
+    );
     expect(ver.value).toMatchObject({ verified: true, kind: "event", app: "tracker", event: "issue.opened" });
 
     // Unsubscribe passes canonical 2026-07-28 { name, arguments, delivery: { mode: "webhook", url } }
-    const unsub = await invokeTool(handler, storage, "routes.unsubscribe", { routeKey: "tracker:issue.opened" });
+    const unsub = await invokeTool(
+      handler,
+      storage,
+      "routes.unsubscribe",
+      { routeKey: "tracker:issue.opened" },
+      linkedAccounts,
+    );
     expect(unsub.value).toMatchObject({ status: "unsubscribed", arguments: { app: "tracker", event: "issue.opened" } });
     expect(mcpCalls.at(-1)).toEqual({
       method: "events/unsubscribe",
+      auth: `Bearer ${executorToken}`,
       params: {
         name: "executor.app_event",
         arguments: { app: "tracker", event: "issue.opened" },
@@ -300,12 +506,208 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     });
 
     // Audit log recorded renewal + 2 wakes + 1 context = 4 rows
-    const deliveries = await invokeTool(handler, storage, "deliveries.list", { limit: 20 });
+    const deliveries = await invokeTool(handler, storage, "deliveries.list", { limit: 20 }, linkedAccounts);
     expect((deliveries.value as unknown[]).length).toBe(4);
 
     // React 19 UI SSR sanity check
     const html = renderToStaticMarkup(createElement("div", { className: "ab-shell" }, "Agent Bus for Executor"));
     expect(html).toContain("Agent Bus for Executor");
+    db.close();
+  });
+
+  // admits: integration: proves two fresh createAgentBusExecutorApp instances backed by the same SQLite DB and provider account preserve non-secret config and secrets across cold isolate recycling, never evaluate Date.now() during module construction, and keep unlinked .many() read tools working while failing closed on secret-requiring actions.
+  it("persists non-secret config in SQLite and resolves provider secrets across cold isolate restarts without top-level Date.now()", async () => {
+    publishedBodies.length = 0;
+    publishedAuthHeaders.length = 0;
+    mcpCalls.length = 0;
+
+    const db = new Database(":memory:");
+    const storage = createSqliteStorage(db);
+    const secret = generateWebhookSecret();
+    const olympusToken = ["sib", "coldrestarttoken1234"].join("_");
+    const executorToken = ["exc", "coldrestartmcp12345"].join("_");
+    const webhookUrl = `${baseUrl}/v1/webhooks/executor/01J00000000000000000000002/coldtok`;
+
+    // Simulate Cloudflare workerd clock: Date.now() returns 0 at top-level module evaluation, real time during requests.
+    const T0 = Date.parse("2026-12-08T11:59:00.000Z");
+    const T1 = Date.parse("2026-12-08T12:00:00.000Z");
+    const T2 = Date.parse("2026-12-08T12:05:00.000Z");
+    let requestActive = false;
+    let currentMs = T0;
+    const workerdClock = () => (requestActive ? currentMs : 0);
+
+    // Isolate A constructed while requestActive === false (workerd top-level Date.now() === 0)
+    const isolateA = createAppHandler(createAgentBusExecutorApp({ now: workerdClock }));
+    await runMigrate(isolateA, storage);
+    const reqs = await readRequirements(isolateA);
+    const linkedAccounts = makeLinkedAccounts(reqs.accounts.app.agentBus.definition, {
+      olympusToken,
+      webhookSecret: secret,
+      executorToken,
+    });
+
+    // Unconfigured config.get during a request must NOT return 1970-01-01T00:00:00.000Z
+    requestActive = true;
+    const beforeCfg = await invokeTool(isolateA, storage, "config.get", {}, EMPTY_ACCOUNTS);
+    expect(beforeCfg.value).toMatchObject({
+      updatedAt: "2026-12-08T11:59:00.000Z",
+      hasOlympusToken: false,
+      hasWebhookSecret: false,
+      hasExecutorToken: false,
+    });
+
+    // Configure non-secret settings on Isolate A at T1
+    currentMs = T1;
+    const configured = await invokeTool(
+      isolateA,
+      storage,
+      "config.configure",
+      {
+        olympusUrl: baseUrl,
+        executorMcpUrl: `${baseUrl}/mcp`,
+        webhookUrl,
+        allowInsecureHttp: true,
+      },
+      linkedAccounts,
+    );
+    expect(configured.value).toMatchObject({
+      olympusUrl: baseUrl,
+      executorMcpUrl: `${baseUrl}/mcp`,
+      webhookUrl,
+      allowInsecureHttp: true,
+      updatedAt: "2026-12-08T12:00:00.000Z",
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      hasExecutorToken: true,
+    });
+
+    // Cold-restart Isolate B at T2 with NO initialConfig URLs or secrets, backed by the same SQLite DB + account
+    requestActive = false;
+    currentMs = T2;
+    const isolateB = createAppHandler(createAgentBusExecutorApp({ now: workerdClock }));
+    requestActive = true;
+
+    const coldCfg = await invokeTool(isolateB, storage, "config.get", {}, linkedAccounts);
+    expect(coldCfg.value).toEqual({
+      olympusUrl: baseUrl,
+      executorMcpUrl: `${baseUrl}/mcp`,
+      webhookUrl,
+      allowInsecureHttp: true,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      hasExecutorToken: true,
+      updatedAt: "2026-12-08T12:00:00.000Z",
+    });
+
+    // Every operational tool works on cold Isolate B without re-running config.configure
+    const sub = await invokeTool(
+      isolateB,
+      storage,
+      "routes.subscribe",
+      { eventName: "executor.app_event", routeKey: "cold:route", arguments: { app: "linear" } },
+      linkedAccounts,
+    );
+    expect(sub.value).toMatchObject({ routeKey: "cold:route", webhookUrl, status: "active" });
+    expect(mcpCalls.at(-1)?.auth).toBe(`Bearer ${executorToken}`);
+
+    const renew = await invokeTool(isolateB, storage, "routes.renewDue", { force: true }, linkedAccounts);
+    expect(renew.value).toMatchObject({ checked: 1, failed: [] });
+
+    const wake = await invokeTool(
+      isolateB,
+      storage,
+      "channel.sendWake",
+      { to: "session:ses_cold_1", body: "Cold isolate wake", kind: "agent.steer", delivery: "steer" },
+      linkedAccounts,
+    );
+    expect(wake.value).toMatchObject({ status: "delivered", httpStatus: 202 });
+    expect(publishedAuthHeaders.at(-1)).toBe(`Bearer ${olympusToken}`);
+
+    const tsSec = Math.floor(T2 / 1000);
+    const rawBody = JSON.stringify({
+      name: "linear.issue.created",
+      eventId: "evt_cold_1",
+      timestamp: new Date(T2).toISOString(),
+    });
+    const sig = await signStandardWebhook(secret, "msg_cold_1", tsSec, rawBody);
+    const verified = await invokeTool(
+      isolateB,
+      storage,
+      "webhooks.verify",
+      { webhookId: "msg_cold_1", webhookTimestamp: String(tsSec), webhookSignature: sig, rawBody },
+      linkedAccounts,
+    );
+    expect(verified.value).toMatchObject({ verified: true, kind: "event", app: "linear", event: "issue.created" });
+
+    const unsub = await invokeTool(isolateB, storage, "routes.unsubscribe", { routeKey: "cold:route" }, linkedAccounts);
+    expect(unsub.value).toMatchObject({ status: "unsubscribed", webhookUrl });
+
+    // Cold Isolate C with NO linked account (.many() === []): reads succeed, secret-requiring calls fail closed
+    const isolateC = createAppHandler(createAgentBusExecutorApp({ now: workerdClock }));
+    const unlinkedCfg = await invokeTool(isolateC, storage, "config.get", {}, EMPTY_ACCOUNTS);
+    expect(unlinkedCfg.value).toEqual({
+      olympusUrl: baseUrl,
+      executorMcpUrl: `${baseUrl}/mcp`,
+      webhookUrl,
+      allowInsecureHttp: true,
+      hasOlympusToken: false,
+      hasWebhookSecret: false,
+      hasExecutorToken: false,
+      updatedAt: "2026-12-08T12:00:00.000Z",
+    });
+    const unlinkedRoutes = await invokeTool(isolateC, storage, "routes.list", { limit: 10 }, EMPTY_ACCOUNTS);
+    expect((unlinkedRoutes.value as unknown[]).length).toBe(1);
+
+    const unlinkedSub = await invokeToolRaw(
+      isolateC,
+      storage,
+      "routes.subscribe",
+      { eventName: "executor.app_event" },
+      EMPTY_ACCOUNTS,
+    );
+    expect(unlinkedSub.body.ok).toBe(false);
+
+    const unlinkedWake = await invokeToolRaw(
+      isolateC,
+      storage,
+      "channel.sendWake",
+      { to: "session:ses_cold_1", body: "No creds" },
+      EMPTY_ACCOUNTS,
+    );
+    expect(unlinkedWake.body.ok).toBe(false);
+
+    const unlinkedVerify = await invokeTool(
+      isolateC,
+      storage,
+      "webhooks.verify",
+      { webhookId: "msg_cold_1", webhookTimestamp: String(tsSec), webhookSignature: sig, rawBody },
+      EMPTY_ACCOUNTS,
+    );
+    expect(unlinkedVerify.value).toEqual({ verified: false, reason: "no_secret" });
+
+    // Fresh DB with plain() URLs supplied via linked account works immediately before config.configure
+    const freshDb = new Database(":memory:");
+    const freshStorage = createSqliteStorage(freshDb);
+    const isolateD = createAppHandler(createAgentBusExecutorApp({ now: workerdClock }));
+    await runMigrate(isolateD, freshStorage);
+    const accountsWithPlainUrls = makeLinkedAccounts(reqs.accounts.app.agentBus.definition, {
+      olympusToken,
+      webhookSecret: secret,
+      olympusUrl: baseUrl,
+      executorMcpUrl: `${baseUrl}/mcp`,
+      webhookUrl,
+    });
+    const plainCfg = await invokeTool(isolateD, freshStorage, "config.get", {}, accountsWithPlainUrls);
+    expect(plainCfg.value).toMatchObject({
+      olympusUrl: baseUrl,
+      executorMcpUrl: `${baseUrl}/mcp`,
+      webhookUrl,
+      hasOlympusToken: true,
+      hasWebhookSecret: true,
+      hasExecutorToken: false,
+    });
+
+    freshDb.close();
     db.close();
   });
 });
