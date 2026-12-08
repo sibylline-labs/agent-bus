@@ -2,7 +2,7 @@
  * Typed Executor App schemas (`apps` runtime validators) shared between server tools and the UI.
  */
 
-import { array, boolean, number, object, string } from "apps";
+import { type JsonObject, type Schema, array, boolean, json, number, object, record, string } from "apps";
 
 export const BusConfigView = object({
   olympusUrl: string(),
@@ -15,9 +15,22 @@ export const BusConfigView = object({
   updatedAt: string(),
 });
 
-export const EventRouteRecord = object({
+export interface EventRoute {
+  readonly routeKey: string;
+  readonly eventName: string;
+  readonly arguments?: JsonObject | undefined;
+  readonly subscriptionId: string;
+  readonly webhookUrl: string;
+  readonly status: string;
+  readonly expiresAt: string;
+  readonly refreshBefore: string;
+  readonly updatedAt: string;
+}
+
+export const EventRouteRecord: Schema<EventRoute> = object({
   routeKey: string(),
   eventName: string(),
+  arguments: record(json()).optional(),
   subscriptionId: string(),
   webhookUrl: string(),
   status: string(),

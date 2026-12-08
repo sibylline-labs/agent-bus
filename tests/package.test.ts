@@ -43,6 +43,7 @@ describe("npm tarball packaging and clean-room install", () => {
     expect(appPack.files).toContain("dist/index.js");
     expect(appPack.files).toContain("dist/index.d.ts");
     expect(appPack.files).toContain("migrations/0001_agent_bus.sql");
+    expect(appPack.files).toContain("migrations/0002_event_route_arguments.sql");
     expect(appPack.files).toContain("ui/index.html");
     expect(appPack.files).toContain("ui/main.tsx");
     expect(appPack.files).toContain("LICENSE");

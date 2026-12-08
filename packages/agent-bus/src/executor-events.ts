@@ -7,8 +7,12 @@
 
 export const MCP_EVENTS_PROTOCOL_VERSION = "2026-07-28" as const;
 
-/** Executor Cloud caps webhook subscriptions at 7 days (604,800 seconds). */
+/** Default hosted Executor Cloud MCP endpoint. */
+export const DEFAULT_EXECUTOR_MCP_URL = "https://mcp.executor.sh/mcp" as const;
+
+/** Executor Cloud caps webhook subscriptions at 7 days (604,800 seconds / 604,800,000 ms). */
 export const EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const EXECUTOR_SUBSCRIPTION_MAX_TTL_MS = EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS * 1000;
 /** Default proactive renewal lead time: 24 hours before `expiresAt`. */
 export const DEFAULT_RENEW_BEFORE_MS = 24 * 60 * 60 * 1000;
 
@@ -22,32 +26,69 @@ export interface ExecutorEventFilter {
   readonly [key: string]: unknown;
 }
 
+export interface ExecutorSubscribeDelivery {
+  readonly mode?: "webhook";
+  /** Legacy alias for `mode`. */
+  readonly type?: "webhook";
+  readonly url: string;
+  readonly secret: string;
+}
+
 export interface ExecutorSubscribeParams {
-  readonly event: string;
-  readonly delivery: {
-    readonly type: "webhook";
-    readonly url: string;
-    readonly secret: string;
-  };
+  /** Canonical MCP event name (e.g. `executor.app_event` or `tracker.issue.opened`). */
+  readonly name?: string;
+  /** Legacy alias for `name`. */
+  readonly event?: string;
+  /** Canonical event filter arguments (e.g. `{ app: "linear", event: "issue.create" }`). */
+  readonly arguments?: ExecutorEventFilter;
+  /** Legacy alias for `arguments`. */
   readonly filter?: ExecutorEventFilter;
+  readonly delivery: ExecutorSubscribeDelivery;
+  /** Canonical subscription TTL in milliseconds (clamped to `[60_000, 604_800_000]`). */
+  readonly ttlMs?: number;
+  /** Legacy alias for `ttlMs` in seconds (clamped to `[60, 604_800]`). */
   readonly ttlSeconds?: number;
+}
+
+export interface ExecutorUnsubscribeDelivery {
+  readonly mode?: "webhook";
+  /** Legacy alias for `mode`. */
+  readonly type?: "webhook";
+  readonly url: string;
+}
+
+export interface ExecutorUnsubscribeParams {
+  /** Canonical MCP event name. */
+  readonly name?: string;
+  /** Legacy alias for `name`. */
+  readonly event?: string;
+  /** Canonical event filter arguments matching the subscription. */
+  readonly arguments?: ExecutorEventFilter;
+  /** Legacy alias for `arguments`. */
+  readonly filter?: ExecutorEventFilter;
+  readonly delivery: ExecutorUnsubscribeDelivery;
 }
 
 export interface ExecutorSubscription {
   readonly subscriptionId: string;
   readonly event: string;
+  readonly name?: string;
   readonly status?: string;
   readonly createdAt?: string;
   readonly expiresAt: string;
+  readonly refreshBefore?: string;
+  readonly resultType?: string;
   readonly delivery?: {
-    readonly type: "webhook";
+    readonly mode: "webhook";
+    readonly type?: "webhook";
     readonly url: string;
   };
+  readonly arguments?: ExecutorEventFilter;
   readonly filter?: ExecutorEventFilter;
 }
 
 export interface ExecutorEventsClientOptions {
-  /** Executor MCP endpoint URL (e.g. `https://app.executor.sh/mcp` or local `http://127.0.0.1:4788/mcp`). */
+  /** Executor MCP endpoint URL (e.g. `https://mcp.executor.sh/mcp` or local `http://127.0.0.1:4788/mcp`). */
   readonly endpoint: string;
   /** Optional Bearer token for Executor Cloud / authenticated MCP endpoints. Never logged. */
   readonly token?: string;
@@ -57,7 +98,7 @@ export interface ExecutorEventsClientOptions {
   readonly fetchImpl?: typeof fetch;
   /** Request timeout in milliseconds (default: 15,000). */
   readonly timeoutMs?: number;
-  /** Extra non-secret headers (e.g. `mcp-protocol-version`). */
+  /** Extra non-secret headers (e.g. custom correlation headers). */
   readonly headers?: Readonly<Record<string, string>>;
 }
 
@@ -82,20 +123,78 @@ interface JsonRpcResponse {
   readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
 }
 
-function parseMaybeSseJson(raw: string, contentType: string): unknown {
-  if (contentType.includes("text/event-stream")) {
-    const lines = raw.split(/\r?\n/);
-    let lastData: string | null = null;
-    for (const line of lines) {
-      if (line.startsWith("data:")) {
-        const payload = line.slice(5).trim();
-        if (payload.length > 0) lastData = payload;
+function parseSseEvents(raw: string): unknown[] {
+  const events: unknown[] = [];
+  let dataLines: string[] = [];
+
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    dataLines = [];
+    if (payload.length === 0 || payload === "[DONE]") return;
+    events.push(JSON.parse(payload) as unknown);
+  };
+
+  for (const line of raw.split(/\r?\n/)) {
+    if (line.trim() === "") {
+      flush();
+      continue;
+    }
+    if (line.startsWith(":")) continue;
+    if (line.startsWith("data:")) {
+      const value = line.slice(5);
+      dataLines.push(value.startsWith(" ") ? value.slice(1) : value);
+    }
+  }
+  flush();
+  return events;
+}
+
+function parseMaybeSseJson(raw: string, contentType: string, expectedId?: number): unknown {
+  const ct = contentType.toLowerCase();
+  const trimmed = raw.trimStart();
+  const looksLikeSse =
+    ct.includes("text/event-stream") ||
+    (!trimmed.startsWith("{") && !trimmed.startsWith("[") && /^(?:event|data|id|retry):/m.test(raw));
+  if (looksLikeSse) {
+    const events = parseSseEvents(raw);
+    if (events.length === 0) throw new Error("Empty SSE response from Executor MCP endpoint");
+    if (expectedId !== undefined) {
+      for (let i = events.length - 1; i >= 0; i--) {
+        const ev = events[i];
+        if (ev && typeof ev === "object" && (ev as JsonRpcResponse).id === expectedId) {
+          return ev;
+        }
       }
     }
-    if (lastData === null) throw new Error("Empty SSE response from Executor MCP endpoint");
-    return JSON.parse(lastData) as unknown;
+    return events[events.length - 1];
   }
   return JSON.parse(raw) as unknown;
+}
+
+function canonicalizeForCompare(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeForCompare);
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key];
+      if (v !== undefined) out[key] = canonicalizeForCompare(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sameSubscriptionDescriptor(
+  existing: ManagedSubscriptionRecord,
+  eventName: string,
+  args: ExecutorEventFilter | undefined,
+  webhookUrl: string,
+): boolean {
+  if (existing.event !== eventName || existing.webhookUrl !== webhookUrl) return false;
+  const existingArgs = existing.arguments ?? existing.filter ?? {};
+  const nextArgs = args ?? {};
+  return JSON.stringify(canonicalizeForCompare(existingArgs)) === JSON.stringify(canonicalizeForCompare(nextArgs));
 }
 
 /**
@@ -126,18 +225,37 @@ export class ExecutorEventsClient {
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const headers: Record<string, string> = {
-        "content-type": "application/json",
-        accept: "application/json, text/event-stream",
-        "mcp-protocol-version": MCP_EVENTS_PROTOCOL_VERSION,
-        ...this.extraHeaders,
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "MCP-Protocol-Version": MCP_EVENTS_PROTOCOL_VERSION,
+        "MCP-Method": method,
       };
-      if (this.token !== undefined) headers.authorization = `Bearer ${this.token}`;
-      if (this.sessionId !== undefined) headers["mcp-session-id"] = this.sessionId;
+      if (this.token !== undefined) headers.Authorization = `Bearer ${this.token}`;
+      if (this.sessionId !== undefined) headers["MCP-Session-Id"] = this.sessionId;
+      for (const [k, v] of Object.entries(this.extraHeaders)) {
+        const lower = k.toLowerCase();
+        for (const existing of Object.keys(headers)) {
+          if (existing.toLowerCase() === lower) delete headers[existing];
+        }
+        headers[k] = v;
+      }
+
+      const existingMeta =
+        typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta)
+          ? (params._meta as Record<string, unknown>)
+          : {};
+      const wireParams: Record<string, unknown> = {
+        ...params,
+        _meta: {
+          ...existingMeta,
+          "io.modelcontextprotocol/protocolVersion": MCP_EVENTS_PROTOCOL_VERSION,
+        },
+      };
 
       const response = await this.fetchImpl(this.endpoint, {
         method: "POST",
         headers,
-        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params: wireParams }),
         signal: controller.signal,
       });
 
@@ -146,7 +264,7 @@ export class ExecutorEventsClient {
       if (!response.ok) {
         let rpcErr: { code: number; message: string; data?: unknown } | undefined;
         try {
-          const parsed = parseMaybeSseJson(bodyText, contentType) as JsonRpcResponse;
+          const parsed = parseMaybeSseJson(bodyText, contentType, id) as JsonRpcResponse;
           if (parsed && typeof parsed === "object" && parsed.error) rpcErr = parsed.error;
         } catch {
           // non-JSON HTTP error
@@ -158,7 +276,7 @@ export class ExecutorEventsClient {
         });
       }
 
-      const parsed = parseMaybeSseJson(bodyText, contentType) as JsonRpcResponse;
+      const parsed = parseMaybeSseJson(bodyText, contentType, id) as JsonRpcResponse;
       if (parsed.error) {
         throw new ExecutorRpcError(parsed.error.message, {
           code: parsed.error.code,
@@ -178,55 +296,123 @@ export class ExecutorEventsClient {
   }
 
   async subscribe(params: ExecutorSubscribeParams): Promise<ExecutorSubscription> {
+    const eventName = params.name ?? params.event;
+    if (!eventName || typeof eventName !== "string") {
+      throw new Error("Executor events/subscribe requires name (or event)");
+    }
+    const mode = params.delivery.mode ?? params.delivery.type ?? "webhook";
+    if (mode !== "webhook") {
+      throw new Error(`Unsupported Executor delivery mode: ${String(mode)}`);
+    }
     if (!params.delivery.secret.startsWith("whsec_")) {
       throw new Error("Executor webhook delivery secret must be a Standard Webhooks whsec_ secret");
     }
+    const args = params.arguments ?? params.filter ?? {};
+    let ttlMs: number;
+    if (params.ttlMs !== undefined) {
+      ttlMs = Math.min(Math.max(60_000, Math.floor(params.ttlMs)), EXECUTOR_SUBSCRIPTION_MAX_TTL_MS);
+    } else if (params.ttlSeconds !== undefined) {
+      ttlMs = Math.min(Math.max(60, Math.floor(params.ttlSeconds)), EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS) * 1000;
+    } else {
+      ttlMs = EXECUTOR_SUBSCRIPTION_MAX_TTL_MS;
+    }
+
     const payload: Record<string, unknown> = {
-      event: params.event,
+      name: eventName,
+      arguments: args,
       delivery: {
-        type: "webhook",
+        mode: "webhook",
         url: params.delivery.url,
         secret: params.delivery.secret,
       },
+      ttlMs,
     };
-    if (params.filter !== undefined) payload.filter = params.filter;
-    if (params.ttlSeconds !== undefined) {
-      payload.ttlSeconds = Math.min(Math.max(60, Math.floor(params.ttlSeconds)), EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS);
-    }
+
     const res = await this.rpc<Record<string, unknown>>("events/subscribe", payload);
     const subscriptionId =
-      typeof res.subscriptionId === "string"
-        ? res.subscriptionId
-        : typeof res.id === "string"
-          ? res.id
+      typeof res.id === "string"
+        ? res.id
+        : typeof res.subscriptionId === "string"
+          ? res.subscriptionId
           : undefined;
-    const expiresAt = typeof res.expiresAt === "string" ? res.expiresAt : undefined;
+    const refreshBefore = typeof res.refreshBefore === "string" ? res.refreshBefore : undefined;
+    const expiresAt = refreshBefore ?? (typeof res.expiresAt === "string" ? res.expiresAt : undefined);
     if (!subscriptionId || !expiresAt) {
-      throw new ExecutorRpcError("Executor events/subscribe response missing subscriptionId or expiresAt", {
+      throw new ExecutorRpcError("Executor events/subscribe response missing id/subscriptionId or refreshBefore/expiresAt", {
         code: -32603,
       });
     }
+    const resolvedName = typeof res.name === "string" ? res.name : typeof res.event === "string" ? res.event : eventName;
+    const hasArgs = params.arguments !== undefined || params.filter !== undefined;
     return {
       subscriptionId,
-      event: typeof res.event === "string" ? res.event : params.event,
+      event: resolvedName,
+      name: resolvedName,
       ...(typeof res.status === "string" ? { status: res.status } : {}),
       ...(typeof res.createdAt === "string" ? { createdAt: res.createdAt } : {}),
       expiresAt,
-      delivery: { type: "webhook", url: params.delivery.url },
-      ...(params.filter !== undefined ? { filter: params.filter } : {}),
+      ...(refreshBefore !== undefined ? { refreshBefore } : {}),
+      ...(typeof res.resultType === "string" ? { resultType: res.resultType } : {}),
+      delivery: { mode: "webhook", url: params.delivery.url },
+      ...(hasArgs ? { arguments: args, filter: args } : {}),
     };
   }
 
-  async unsubscribe(subscriptionId: string): Promise<void> {
-    await this.rpc("events/unsubscribe", { subscriptionId });
+  /**
+   * Unsubscribe an Executor MCP Event.
+   *
+   * Live hosted `2026-07-28` Executor Cloud expects `{ name, arguments, delivery: { mode: "webhook", url } }`.
+   * Passing a string `subscriptionId` is supported only as a legacy fallback for mock or older servers.
+   */
+  async unsubscribe(target: ExecutorUnsubscribeParams | string): Promise<void> {
+    if (typeof target === "string") {
+      await this.rpc("events/unsubscribe", { subscriptionId: target });
+      return;
+    }
+    const name = target.name ?? target.event;
+    if (!name || typeof name !== "string") {
+      throw new Error("Executor events/unsubscribe requires name (or event)");
+    }
+    const mode = target.delivery.mode ?? target.delivery.type ?? "webhook";
+    if (mode !== "webhook") {
+      throw new Error(`Unsupported Executor delivery mode: ${String(mode)}`);
+    }
+    const args = target.arguments ?? target.filter ?? {};
+    await this.rpc("events/unsubscribe", {
+      name,
+      arguments: args,
+      delivery: {
+        mode: "webhook",
+        url: target.delivery.url,
+      },
+    });
   }
 
   async listSubscriptions(): Promise<readonly ExecutorSubscription[]> {
-    const res = await this.rpc<{ readonly subscriptions?: readonly ExecutorSubscription[] }>(
+    const res = await this.rpc<{ readonly subscriptions?: readonly Record<string, unknown>[] }>(
       "events/subscriptions/list",
       {},
     );
-    return Array.isArray(res?.subscriptions) ? res.subscriptions : [];
+    if (!Array.isArray(res?.subscriptions)) return [];
+    return res.subscriptions.map((rec) => {
+      const subscriptionId =
+        typeof rec.id === "string"
+          ? rec.id
+          : typeof rec.subscriptionId === "string"
+            ? rec.subscriptionId
+            : "";
+      const refreshBefore = typeof rec.refreshBefore === "string" ? rec.refreshBefore : undefined;
+      const expiresAt = refreshBefore ?? (typeof rec.expiresAt === "string" ? rec.expiresAt : "");
+      const eventName = typeof rec.name === "string" ? rec.name : typeof rec.event === "string" ? rec.event : "";
+      return {
+        ...(rec as unknown as ExecutorSubscription),
+        subscriptionId,
+        event: eventName,
+        ...(eventName ? { name: eventName } : {}),
+        expiresAt,
+        ...(refreshBefore !== undefined ? { refreshBefore } : {}),
+      };
+    });
   }
 }
 
@@ -238,6 +424,7 @@ export interface ManagedSubscriptionRecord {
   readonly expiresAt: string;
   readonly refreshBefore: string;
   readonly filter?: ExecutorEventFilter;
+  readonly arguments?: ExecutorEventFilter;
 }
 
 export interface SubscriptionStateStore {
@@ -255,7 +442,9 @@ export interface SubscriptionRenewerOptions {
     | { readonly url: string; readonly secret: string };
   /** Renew when `now >= expiresAt - renewBeforeMs` (default 24 hours). */
   readonly renewBeforeMs?: number;
-  /** Optional TTL requested on renew (default 7 days). */
+  /** Optional TTL requested on renew in milliseconds (default 7 days). */
+  readonly ttlMs?: number;
+  /** Legacy alias for `ttlMs` in seconds (default 7 days). */
   readonly ttlSeconds?: number;
   /** Optional clock for deterministic tests. */
   readonly now?: () => number;
@@ -278,15 +467,15 @@ export function computeRefreshBeforeIso(expiresAtIso: string, renewBeforeMs = DE
  *
  * Persists only non-secret metadata (`subscriptionId`, `event`, `webhookUrl`, `expiresAt`,
  * `refreshBefore`); signing secrets are fetched fresh via `getDeliveryCredentials()` and never
- * written to disk. On renewal, subscribes the replacement **before** unsubscribing the old id
- * so zero events are dropped across the rollover window.
+ * written to disk. On renewal, subscribes the replacement **before** unsubscribing any superseded
+ * descriptor (when the webhook URL or arguments changed) so zero events are dropped across rollover.
  */
 export class SubscriptionRenewer {
   private readonly client: ExecutorEventsClient;
   private readonly store: SubscriptionStateStore;
   private readonly getDeliveryCredentials: SubscriptionRenewerOptions["getDeliveryCredentials"];
   private readonly renewBeforeMs: number;
-  private readonly ttlSeconds: number;
+  private readonly ttlMs: number;
   private readonly now: () => number;
 
   constructor(options: SubscriptionRenewerOptions) {
@@ -294,40 +483,54 @@ export class SubscriptionRenewer {
     this.store = options.store;
     this.getDeliveryCredentials = options.getDeliveryCredentials;
     this.renewBeforeMs = options.renewBeforeMs ?? DEFAULT_RENEW_BEFORE_MS;
-    this.ttlSeconds = options.ttlSeconds ?? EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS;
+    this.ttlMs =
+      options.ttlMs ??
+      (options.ttlSeconds !== undefined
+        ? Math.min(Math.max(60, Math.floor(options.ttlSeconds)), EXECUTOR_SUBSCRIPTION_MAX_TTL_SECONDS) * 1000
+        : EXECUTOR_SUBSCRIPTION_MAX_TTL_MS);
     this.now = options.now ?? (() => Date.now());
   }
 
   /** Subscribe an event and persist its non-secret renewal record under `key` (default `event`). */
   async ensureSubscribed(
     event: string,
-    opts: { readonly key?: string; readonly filter?: ExecutorEventFilter } = {},
+    opts: { readonly key?: string; readonly arguments?: ExecutorEventFilter; readonly filter?: ExecutorEventFilter } = {},
   ): Promise<ManagedSubscriptionRecord> {
     const key = opts.key ?? event;
+    const eventArgs = opts.arguments ?? opts.filter;
     const existing = (await this.store.listManagedSubscriptions()).find((r) => r.key === key);
     if (existing && Date.parse(existing.refreshBefore) > this.now()) {
       return existing;
     }
     const creds = await this.getDeliveryCredentials();
     const sub = await this.client.subscribe({
-      event,
-      delivery: { type: "webhook", url: creds.url, secret: creds.secret },
-      ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
-      ttlSeconds: this.ttlSeconds,
+      name: event,
+      ...(eventArgs !== undefined ? { arguments: eventArgs } : {}),
+      delivery: { mode: "webhook", url: creds.url, secret: creds.secret },
+      ttlMs: this.ttlMs,
     });
+    const refreshBefore = sub.refreshBefore ?? computeRefreshBeforeIso(sub.expiresAt, this.renewBeforeMs);
     const record: ManagedSubscriptionRecord = {
       key,
       event,
       subscriptionId: sub.subscriptionId,
       webhookUrl: creds.url,
       expiresAt: sub.expiresAt,
-      refreshBefore: computeRefreshBeforeIso(sub.expiresAt, this.renewBeforeMs),
-      ...(opts.filter !== undefined ? { filter: opts.filter } : {}),
+      refreshBefore,
+      ...(eventArgs !== undefined ? { filter: eventArgs } : {}),
     };
     await this.store.saveManagedSubscription(record);
-    if (existing && existing.subscriptionId !== sub.subscriptionId) {
+    if (
+      existing &&
+      existing.subscriptionId !== sub.subscriptionId &&
+      !sameSubscriptionDescriptor(existing, event, eventArgs, creds.url)
+    ) {
       try {
-        await this.client.unsubscribe(existing.subscriptionId);
+        await this.client.unsubscribe({
+          name: existing.event,
+          arguments: existing.arguments ?? existing.filter ?? {},
+          delivery: { mode: "webhook", url: existing.webhookUrl },
+        });
       } catch {
         // Best-effort cleanup of expiring predecessor after replacement succeeded.
       }
@@ -339,7 +542,11 @@ export class SubscriptionRenewer {
   async remove(key: string): Promise<boolean> {
     const existing = (await this.store.listManagedSubscriptions()).find((r) => r.key === key);
     if (!existing) return false;
-    await this.client.unsubscribe(existing.subscriptionId);
+    await this.client.unsubscribe({
+      name: existing.event,
+      arguments: existing.arguments ?? existing.filter ?? {},
+      delivery: { mode: "webhook", url: existing.webhookUrl },
+    });
     await this.store.deleteManagedSubscription(key);
     return true;
   }
@@ -354,27 +561,36 @@ export class SubscriptionRenewer {
     for (const rec of records) {
       const refreshMs = Date.parse(rec.refreshBefore);
       if (!Number.isNaN(refreshMs) && refreshMs > nowMs) continue;
+      const recArgs = rec.arguments ?? rec.filter;
       try {
         const creds = await this.getDeliveryCredentials();
         const fresh = await this.client.subscribe({
-          event: rec.event,
-          delivery: { type: "webhook", url: creds.url, secret: creds.secret },
-          ...(rec.filter !== undefined ? { filter: rec.filter } : {}),
-          ttlSeconds: this.ttlSeconds,
+          name: rec.event,
+          ...(recArgs !== undefined ? { arguments: recArgs } : {}),
+          delivery: { mode: "webhook", url: creds.url, secret: creds.secret },
+          ttlMs: this.ttlMs,
         });
+        const refreshBefore = fresh.refreshBefore ?? computeRefreshBeforeIso(fresh.expiresAt, this.renewBeforeMs);
         const next: ManagedSubscriptionRecord = {
           key: rec.key,
           event: rec.event,
           subscriptionId: fresh.subscriptionId,
           webhookUrl: creds.url,
           expiresAt: fresh.expiresAt,
-          refreshBefore: computeRefreshBeforeIso(fresh.expiresAt, this.renewBeforeMs),
-          ...(rec.filter !== undefined ? { filter: rec.filter } : {}),
+          refreshBefore,
+          ...(recArgs !== undefined ? { filter: recArgs } : {}),
         };
         await this.store.saveManagedSubscription(next);
-        if (rec.subscriptionId !== fresh.subscriptionId) {
+        if (
+          rec.subscriptionId !== fresh.subscriptionId &&
+          !sameSubscriptionDescriptor(rec, rec.event, recArgs, creds.url)
+        ) {
           try {
-            await this.client.unsubscribe(rec.subscriptionId);
+            await this.client.unsubscribe({
+              name: rec.event,
+              arguments: recArgs ?? {},
+              delivery: { mode: "webhook", url: rec.webhookUrl },
+            });
           } catch {
             // Best-effort unsubscribe of predecessor.
           }

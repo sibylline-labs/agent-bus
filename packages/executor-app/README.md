@@ -4,8 +4,8 @@ Deployable **Executor App** (`defineApp`) connecting Executor MCP Events (`2026-
 
 ## Tools
 
-- `config.configure` / `config.get` — configure Olympus API URL, Executor MCP endpoint, and webhook URL (secrets are kept in memory / Executor secrets and never written to SQLite).
-- `routes.subscribe` / `routes.unsubscribe` / `routes.list` / `routes.renewDue` — subscribe Executor MCP Events to Olympus Bus and renew before the 7-day expiry window.
+- `config.configure` / `config.get` — configure Olympus API URL, Executor MCP endpoint (defaults to `https://mcp.executor.sh/mcp`), and webhook URL (secrets are kept in memory / Executor secrets and never written to SQLite).
+- `routes.subscribe` / `routes.unsubscribe` / `routes.list` / `routes.renewDue` — subscribe Executor `2026-07-28` MCP Events (`name`, `arguments`, `ttlMs`, `delivery.mode = "webhook"`) to Olympus Bus, store route descriptors (`event_name`, `arguments_json`, `webhook_url`) for clean `events/unsubscribe`, and renew before expiry.
 - `channel.sendWake` — send standing-gated `agent.steer` or `agent.nudge` messages to active sessions (`session:`, `agent:`, `issue:`, `repo:`, `lane:`) via `POST /v1/bus/publish` with secret-prefix refusal.
 - `channel.postContext` — send passive `duck.context` announcements without interrupting running turns.
 - `webhooks.verify` — dry-run Standard Webhooks `whsec_` signature verification and content-free `bus-envelope@1` mapping.

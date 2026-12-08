@@ -52,17 +52,23 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
 
   interface ExecutorSub {
     subscriptionId: string;
-    event: string;
+    name: string;
+    arguments: Record<string, unknown>;
     url: string;
     secret: string;
-    expiresAt: string;
+    refreshBefore: string;
   }
   const executorSubs = new Map<string, ExecutorSub>();
   let subSeq = 0;
   let challengeVerified = false;
+  let lastUnsubscribeParams: Record<string, unknown> | null = null;
+
+  function descriptorKey(name: string, args: Record<string, unknown>, url: string): string {
+    return `${name}::${JSON.stringify(args)}::${url}`;
+  }
 
   async function emitFromExecutor(subId: string, webhookId: string, eventName: string, eventId: string, secretProse: string) {
-    const sub = executorSubs.get(subId);
+    const sub = [...executorSubs.values()].find((s) => s.subscriptionId === subId);
     if (!sub) throw new Error(`Unknown subscription ${subId}`);
     const nowSec = Math.floor(Date.now() / 1000);
     const body = JSON.stringify({
@@ -183,8 +189,25 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
       hostname: "127.0.0.1",
       async fetch(req) {
         const rpc = (await req.json()) as { id: number; method: string; params?: Record<string, unknown> };
+        expect(req.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+        expect(req.headers.get("mcp-method")).toBe(rpc.method);
+        expect(req.headers.get("accept")).toBe("application/json, text/event-stream");
+        expect((rpc.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"]).toBe(
+          "2026-07-28",
+        );
+
         if (rpc.method === "events/subscribe") {
-          const p = rpc.params as { event: string; delivery: { type: string; url: string; secret: string }; ttlSeconds?: number };
+          const p = rpc.params as {
+            name: string;
+            arguments: Record<string, unknown>;
+            delivery: { mode: string; url: string; secret: string };
+            ttlMs: number;
+          };
+          expect(typeof p.name).toBe("string");
+          expect(typeof p.arguments).toBe("object");
+          expect(p.delivery.mode).toBe("webhook");
+          expect(typeof p.ttlMs).toBe("number");
+
           const challenge = `chal_${++subSeq}`;
           const nowSec = Math.floor(Date.now() / 1000);
           const challengeBody = JSON.stringify({ type: "verification", challenge });
@@ -208,24 +231,40 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
             });
           }
           challengeVerified = true;
-          const subscriptionId = `sub_live_${subSeq}`;
-          const expiresAt = new Date(Date.now() + (p.ttlSeconds ?? 604_800) * 1000).toISOString();
-          executorSubs.set(subscriptionId, {
+          const subscriptionId = `evs_live_${subSeq}`;
+          const refreshBefore = new Date(Date.now() + p.ttlMs - 24 * 60 * 60 * 1000).toISOString();
+          executorSubs.set(descriptorKey(p.name, p.arguments, p.delivery.url), {
             subscriptionId,
-            event: p.event,
+            name: p.name,
+            arguments: p.arguments,
             url: p.delivery.url,
             secret: p.delivery.secret,
-            expiresAt,
+            refreshBefore,
           });
-          return Response.json({
+          const rpcRes = {
             jsonrpc: "2.0",
             id: rpc.id,
-            result: { subscriptionId, event: p.event, expiresAt },
-          });
+            result: { id: subscriptionId, refreshBefore, resultType: "complete" },
+          };
+          if (subSeq > 1) {
+            return new Response(`event: message\ndata: ${JSON.stringify(rpcRes)}\n\n`, {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          return Response.json(rpcRes);
         }
         if (rpc.method === "events/unsubscribe") {
-          const p = rpc.params as { subscriptionId: string };
-          executorSubs.delete(p.subscriptionId);
+          const p = rpc.params as {
+            name: string;
+            arguments: Record<string, unknown>;
+            delivery: { mode: string; url: string };
+          };
+          expect(typeof p.name).toBe("string");
+          expect(typeof p.arguments).toBe("object");
+          expect(p.delivery.mode).toBe("webhook");
+          expect(typeof p.delivery.url).toBe("string");
+          lastUnsubscribeParams = rpc.params ?? null;
+          executorSubs.delete(descriptorKey(p.name, p.arguments, p.delivery.url));
           return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { ok: true } });
         }
         return Response.json({ jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "unknown method" } });
@@ -257,7 +296,7 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
     // Step 1: Subscribe Executor MCP Event -> triggers real signed verification challenge to Olympus ingest
     const sub = await renewer.ensureSubscribed("tracker.issue.opened");
     expect(challengeVerified).toBe(true);
-    expect(sub.subscriptionId).toBe("sub_live_1");
+    expect(sub.subscriptionId).toBe("evs_live_1");
 
     // Step 2: Connect local laptop wake bridge and receive live event #1
     const wakes: LocalWakePayload[] = [];
@@ -353,13 +392,22 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
     expect(machineCursors.get("dev-laptop-e2e")).toBe(4);
     expect(store2.getHighestHandledSeq()).toBe(4);
 
-    // Proactive 7-day renewal rotated sub_live_1 -> sub_live_2 without writing webhook secret to disk!
+    // Proactive 7-day renewal rotated evs_live_1 -> evs_live_2 without writing webhook secret to disk!
     const managed = store2.listManagedSubscriptions();
     expect(managed).toHaveLength(1);
-    expect(managed[0]?.subscriptionId).toBe("sub_live_2");
-    expect(executorSubs.has("sub_live_1")).toBe(false);
-    expect(executorSubs.has("sub_live_2")).toBe(true);
+    expect(managed[0]?.subscriptionId).toBe("evs_live_2");
+    expect([...executorSubs.values()].map((s) => s.subscriptionId)).toEqual(["evs_live_2"]);
     expect(readFileSync(storePath, "utf8")).not.toContain(WEBHOOK_SECRET);
+
+    // Explicit remove sends canonical 2026-07-28 unsubscribe descriptor
+    expect(await renewer2.remove("tracker.issue.opened")).toBe(true);
+    expect(executorSubs.size).toBe(0);
+    expect(lastUnsubscribeParams).toEqual({
+      name: "tracker.issue.opened",
+      arguments: {},
+      delivery: { mode: "webhook", url: webhookUrl },
+      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+    });
 
     await bridge2.stop();
   });
