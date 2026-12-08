@@ -1,0 +1,7 @@
+node_modules/
+dist/
+packages/*/dist/
+.claude/worktrees/
+data/
+*.tgz
+.DS_Store

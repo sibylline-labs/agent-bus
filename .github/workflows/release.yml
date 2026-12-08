@@ -1,0 +1,193 @@
+name: release
+
+# Publishes @sibylline-labs/agent-bus and @sibylline-labs/agent-bus-executor-app
+# to npm via OIDC trusted publishing (`id-token: write`). Holds zero long-lived registry tokens.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0 or v0.1.0-rc.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Publish under the next dist-tag"
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: validate release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            tag="$INPUT_TAG"
+            pre="$INPUT_PRERELEASE"
+          else
+            tag="$REF_NAME"
+            if [[ "$tag" == *-* ]]; then pre=true; else pre=false; fi
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error title=Invalid tag::'$tag' must match vX.Y.Z"
+            exit 1
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >>"$GITHUB_OUTPUT"
+
+  verify:
+    name: verify full CI matrix before publish
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: .bun-version
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - run: bun install --frozen-lockfile
+      - run: bun run ci
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-bus-dist
+          path: packages/agent-bus/dist
+          if-no-files-found: error
+          retention-days: 1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: executor-app-dist
+          path: packages/executor-app/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  npm-client:
+    name: publish @sibylline-labs/agent-bus (OIDC)
+    needs: [plan, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-bus-dist
+          path: packages/agent-bus/dist
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Verify npm supports trusted publishing
+        run: |
+          v=$(npm --version)
+          IFS=. read -r major minor patch <<<"${v%%-*}"
+          if (( major < 11 || (major == 11 && (minor < 5 || (minor == 5 && patch < 1))) )); then
+            echo "::error title=npm too old::npm $v requires >= 11.5.1 for OIDC trusted publishing"
+            exit 1
+          fi
+
+      - name: Stamp version and publish
+        working-directory: packages/agent-bus
+        run: |
+          npm version "${TAG#v}" --no-git-tag-version --ignore-scripts
+          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
+          npm publish --dry-run --ignore-scripts --tag "$dist"
+          if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
+            echo "@sibylline-labs/agent-bus@${TAG#v} is already published"
+            exit 0
+          fi
+          npm publish --access public --ignore-scripts --tag "$dist"
+
+  npm-executor-app:
+    name: publish @sibylline-labs/agent-bus-executor-app (OIDC)
+    needs: [plan, verify, npm-client]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: executor-app-dist
+          path: packages/executor-app/dist
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Verify npm supports trusted publishing
+        run: |
+          v=$(npm --version)
+          IFS=. read -r major minor patch <<<"${v%%-*}"
+          if (( major < 11 || (major == 11 && (minor < 5 || (minor == 5 && patch < 1))) )); then
+            echo "::error title=npm too old::npm $v requires >= 11.5.1 for OIDC trusted publishing"
+            exit 1
+          fi
+
+      - name: Stamp version and publish
+        working-directory: packages/executor-app
+        run: |
+          npm version "${TAG#v}" --no-git-tag-version --ignore-scripts
+          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
+          npm publish --dry-run --ignore-scripts --tag "$dist"
+          if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus-executor-app@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
+            echo "@sibylline-labs/agent-bus-executor-app@${TAG#v} is already published"
+            exit 0
+          fi
+          npm publish --access public --ignore-scripts --tag "$dist"

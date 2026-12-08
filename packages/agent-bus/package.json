@@ -1,0 +1,57 @@
+{
+  "name": "@sibylline-labs/agent-bus",
+  "version": "0.1.0",
+  "description": "Standalone public Olympus Bus client, Standard Webhooks verifier, and sleep-proof Executor MCP Events cursor-replay adapter",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sibylline-labs/agent-bus.git",
+    "directory": "packages/agent-bus"
+  },
+  "homepage": "https://github.com/sibylline-labs/agent-bus#readme",
+  "bugs": {
+    "url": "https://github.com/sibylline-labs/agent-bus/issues"
+  },
+  "keywords": [
+    "agent-bus",
+    "mcp-events",
+    "executor",
+    "standard-webhooks",
+    "ai-agents",
+    "opencode",
+    "claude-code",
+    "websocket",
+    "cursor-replay"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "bin": {
+    "agent-bus": "dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.core.json && tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {}
+}
