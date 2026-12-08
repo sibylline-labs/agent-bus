@@ -1,0 +1,27 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "lib": ["ES2023", "WebWorker"],
+    "types": []
+  },
+  "include": [
+    "src/core.ts",
+    "src/envelope.ts",
+    "src/channel.ts",
+    "src/wire.ts",
+    "src/standard-webhooks.ts",
+    "src/executor-events.ts",
+    "src/memory-store.ts",
+    "src/client.ts",
+    "src/wake-bridge.ts"
+  ]
+}

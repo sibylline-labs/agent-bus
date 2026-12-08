@@ -1,0 +1,68 @@
+{
+  "name": "@sibylline-labs/agent-bus-executor-app",
+  "version": "0.1.0",
+  "description": "Deployable Executor App for Olympus Agent Bus: route Executor MCP Events to Olympus Bus, auto-renew 7-day subscriptions, send standing-gated wakes, and monitor live deliveries",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sibylline-labs/agent-bus.git",
+    "directory": "packages/executor-app"
+  },
+  "homepage": "https://github.com/sibylline-labs/agent-bus#readme",
+  "bugs": {
+    "url": "https://github.com/sibylline-labs/agent-bus/issues"
+  },
+  "keywords": [
+    "agent-bus",
+    "executor",
+    "executor-app",
+    "mcp-events",
+    "ai-agents",
+    "opencode",
+    "claude-code"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js"
+    }
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "ui",
+    "LICENSE",
+    "README.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@sibylline-labs/agent-bus": "^0.1.0",
+    "apps": ">=0.0.1-beta.1",
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  }
+}

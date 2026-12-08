@@ -1,0 +1,32 @@
+{
+  "name": "@sibylline-labs/agent-bus-workspace",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "bun@1.4.4",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bunx tsc -p packages/agent-bus/tsconfig.json && bunx tsc -p packages/executor-app/tsconfig.json",
+    "typecheck": "bunx tsc --noEmit -p packages/agent-bus/tsconfig.core.json && bunx tsc --noEmit -p packages/agent-bus/tsconfig.json && bunx tsc --noEmit -p packages/executor-app/tsconfig.json && bunx tsc --noEmit -p packages/executor-app/tsconfig.ui.json && bunx tsc --noEmit -p tsconfig.json",
+    "lint:scrub": "bun scripts/scrub-check.ts --history",
+    "test:unit": "bun test ./tests/*.test.ts",
+    "test:e2e": "bun test ./tests/e2e/sleep-proof-wake.test.ts",
+    "test:executor-e2e": "bun test ./tests/e2e/executor-runtime.test.ts",
+    "test:node": "node --test tests/runtimes/node-smoke.test.mjs",
+    "test:package": "bun test ./tests/package.test.ts",
+    "test": "bun run build && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
+    "ci": "bun run build && bun run typecheck && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "apps": "0.0.1-beta.143",
+    "bun-types": "1.4.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "6.0.3"
+  }
+}
