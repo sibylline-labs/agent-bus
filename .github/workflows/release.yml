@@ -137,7 +137,7 @@ jobs:
       - name: Stamp version and publish
         working-directory: packages/agent-bus
         run: |
-          npm version "${TAG#v}" --no-git-tag-version --ignore-scripts
+          npm pkg set version="${TAG#v}" --ignore-scripts
           if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
           npm publish --dry-run --ignore-scripts --tag "$dist"
           if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
@@ -183,7 +183,7 @@ jobs:
       - name: Stamp version and publish
         working-directory: packages/executor-app
         run: |
-          npm version "${TAG#v}" --no-git-tag-version --ignore-scripts
+          npm pkg set version="${TAG#v}" --ignore-scripts
           if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
           npm publish --dry-run --ignore-scripts --tag "$dist"
           if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus-executor-app@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
