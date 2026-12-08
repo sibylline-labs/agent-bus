@@ -9,8 +9,12 @@ import { createAppHandler, hostContext } from "apps/host";
 import { generateWebhookSecret, signStandardWebhook } from "@sibylline-labs/agent-bus/core";
 import { createAgentBusExecutorApp } from "@sibylline-labs/agent-bus-executor-app";
 
-const MIGRATION_SQL = readFileSync(
+const MIGRATION_0001_SQL = readFileSync(
   join(import.meta.dir, "../packages/executor-app/migrations/0001_agent_bus.sql"),
+  "utf8",
+);
+const MIGRATION_0002_SQL = readFileSync(
+  join(import.meta.dir, "../packages/executor-app/migrations/0002_event_route_arguments.sql"),
   "utf8",
 );
 
@@ -62,7 +66,10 @@ interface HostCallResponse {
   readonly events?: readonly { readonly name: string; readonly data: unknown; readonly filters?: unknown }[];
 }
 
-const APP_FILES = [{ path: "migrations/0001_agent_bus.sql", content: MIGRATION_SQL }] as const;
+const APP_FILES = [
+  { path: "migrations/0001_agent_bus.sql", content: MIGRATION_0001_SQL },
+  { path: "migrations/0002_event_route_arguments.sql", content: MIGRATION_0002_SQL },
+] as const;
 
 async function invokeTool(
   handler: ReturnType<typeof createAppHandler>,
@@ -90,6 +97,7 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
   let subCounter = 0;
   let nextPublishStatus = 202;
   const publishedBodies: unknown[] = [];
+  const mcpCalls: { method: string; params: Record<string, unknown> }[] = [];
 
   beforeAll(() => {
     server = Bun.serve({
@@ -99,16 +107,46 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
         const url = new URL(req.url);
         if (url.pathname === "/mcp" && req.method === "POST") {
           const body = (await req.json()) as { id: number; method: string; params?: Record<string, unknown> };
+          expect(req.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+          expect(req.headers.get("mcp-method")).toBe(body.method);
+          expect(req.headers.get("accept")).toBe("application/json, text/event-stream");
+          expect((body.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"]).toBe(
+            "2026-07-28",
+          );
+          mcpCalls.push({ method: body.method, params: body.params ?? {} });
+
           if (body.method === "events/subscribe") {
-            const subId = `sub_app_${++subCounter}`;
-            const expiresAt = new Date(Date.parse("2026-12-15T00:00:00.000Z")).toISOString();
-            return Response.json({
-              jsonrpc: "2.0",
-              id: body.id,
-              result: { subscriptionId: subId, event: body.params?.event, expiresAt },
-            });
+            const p = body.params as {
+              name: string;
+              arguments: Record<string, unknown>;
+              delivery: { mode: string; url: string; secret: string };
+              ttlMs: number;
+            };
+            expect(typeof p.name).toBe("string");
+            expect(typeof p.arguments).toBe("object");
+            expect(p.delivery.mode).toBe("webhook");
+            expect(typeof p.ttlMs).toBe("number");
+            const subId = `evs_app_${++subCounter}`;
+            const refreshBefore = new Date(Date.parse("2026-12-14T00:00:00.000Z")).toISOString();
+            return new Response(
+              `event: message\ndata: ${JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { id: subId, refreshBefore, resultType: "complete" },
+              })}\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            );
           }
           if (body.method === "events/unsubscribe") {
+            const p = body.params as {
+              name: string;
+              arguments: Record<string, unknown>;
+              delivery: { mode: string; url: string };
+            };
+            expect(typeof p.name).toBe("string");
+            expect(typeof p.arguments).toBe("object");
+            expect(p.delivery.mode).toBe("webhook");
+            expect(typeof p.delivery.url).toBe("string");
             return Response.json({ jsonrpc: "2.0", id: body.id, result: { ok: true } });
           }
         }
@@ -134,6 +172,10 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     const token = ["sib", "executorapptoken1234"].join("_");
     let nowMs = Date.parse("2026-12-08T00:00:00.000Z");
 
+    const defaultApp = createAgentBusExecutorApp();
+    const defaultCfg = await invokeTool(createAppHandler(defaultApp), createSqliteStorage(new Database(":memory:")), "config.get", {});
+    expect(defaultCfg.value).toMatchObject({ executorMcpUrl: "https://mcp.executor.sh/mcp" });
+
     const app = createAgentBusExecutorApp({
       olympusUrl: baseUrl,
       executorMcpUrl: `${baseUrl}/mcp`,
@@ -151,11 +193,12 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     );
     expect(migRes.ok).toBe(true);
 
+    const webhookUrl = `${baseUrl}/v1/webhooks/executor/01J00000000000000000000001/tok`;
     const cfgRes = await invokeTool(handler, storage, "config.configure", {
       olympusUrl: baseUrl,
       olympusToken: token,
       executorMcpUrl: `${baseUrl}/mcp`,
-      webhookUrl: `${baseUrl}/v1/webhooks/executor/01J00000000000000000000001/tok`,
+      webhookUrl,
       webhookSecret: secret,
       allowInsecureHttp: true,
     });
@@ -168,21 +211,36 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     expect(rawConfigRow).not.toContain(token);
     expect(rawConfigRow).not.toContain(secret);
 
-    // Subscribe + list + declared event emission
-    const subRes = await invokeTool(handler, storage, "routes.subscribe", { eventName: "tracker.issue.opened" });
-    expect(subRes.value).toMatchObject({ subscriptionId: "sub_app_1", status: "active" });
+    // Subscribe with arguments + list + declared event emission
+    const subRes = await invokeTool(handler, storage, "routes.subscribe", {
+      eventName: "executor.app_event",
+      routeKey: "tracker:issue.opened",
+      arguments: { app: "tracker", event: "issue.opened" },
+      ttlMs: 86_400_000,
+    });
+    expect(subRes.value).toMatchObject({
+      routeKey: "tracker:issue.opened",
+      eventName: "executor.app_event",
+      arguments: { app: "tracker", event: "issue.opened" },
+      subscriptionId: "evs_app_1",
+      status: "active",
+    });
     expect(subRes.events?.some((e) => e.name === "route.updated")).toBe(true);
     const listRes = await invokeTool(handler, storage, "routes.list", { limit: 10 });
     expect(listRes.value as unknown[]).toHaveLength(1);
+    expect((listRes.value as { arguments?: unknown }[])[0]?.arguments).toEqual({ app: "tracker", event: "issue.opened" });
 
-    // Advance clock past refreshBefore -> make-before-break renewDue
+    // Advance clock past refreshBefore -> renewDue preserves arguments and refreshes route
     nowMs = Date.parse("2026-12-14T12:00:00.000Z");
     const renewed = await invokeTool(handler, storage, "routes.renewDue", { force: false });
     expect(renewed.value).toMatchObject({
       checked: 1,
       failed: [],
     });
-    expect((renewed.value as { renewed: { subscriptionId: string }[] }).renewed[0]?.subscriptionId).toBe("sub_app_2");
+    expect((renewed.value as { renewed: { subscriptionId: string; arguments?: unknown }[] }).renewed[0]).toMatchObject({
+      subscriptionId: "evs_app_2",
+      arguments: { app: "tracker", event: "issue.opened" },
+    });
 
     // Standing-gated wake & passive context
     const wakeRes = await invokeTool(handler, storage, "channel.sendWake", {
@@ -228,9 +286,18 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     });
     expect(ver.value).toMatchObject({ verified: true, kind: "event", app: "tracker", event: "issue.opened" });
 
-    // Unsubscribe
-    const unsub = await invokeTool(handler, storage, "routes.unsubscribe", { routeKey: "tracker.issue.opened" });
-    expect(unsub.value).toMatchObject({ status: "unsubscribed" });
+    // Unsubscribe passes canonical 2026-07-28 { name, arguments, delivery: { mode: "webhook", url } }
+    const unsub = await invokeTool(handler, storage, "routes.unsubscribe", { routeKey: "tracker:issue.opened" });
+    expect(unsub.value).toMatchObject({ status: "unsubscribed", arguments: { app: "tracker", event: "issue.opened" } });
+    expect(mcpCalls.at(-1)).toEqual({
+      method: "events/unsubscribe",
+      params: {
+        name: "executor.app_event",
+        arguments: { app: "tracker", event: "issue.opened" },
+        delivery: { mode: "webhook", url: webhookUrl },
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      },
+    });
 
     // Audit log recorded renewal + 2 wakes + 1 context = 4 rows
     const deliveries = await invokeTool(handler, storage, "deliveries.list", { limit: 20 });

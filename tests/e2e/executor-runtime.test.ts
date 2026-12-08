@@ -152,6 +152,7 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
   let nextRpcId = 10;
   let subSeq = 0;
   const publishedWakes: unknown[] = [];
+  const mcpCalls: { method: string; params: Record<string, unknown> }[] = [];
 
   beforeAll(async () => {
     mkdirSync(scratchDir, { recursive: true });
@@ -164,16 +165,49 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
         const url = new URL(req.url);
         if (url.pathname === "/mcp" && req.method === "POST") {
           const rpc = (await req.json()) as { id: number; method: string; params?: Record<string, unknown> };
+          expect(req.headers.get("mcp-protocol-version")).toBe("2026-07-28");
+          expect(req.headers.get("mcp-method")).toBe(rpc.method);
+          expect(req.headers.get("accept")).toBe("application/json, text/event-stream");
+          expect((rpc.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"]).toBe(
+            "2026-07-28",
+          );
+          mcpCalls.push({ method: rpc.method, params: rpc.params ?? {} });
+
           if (rpc.method === "events/subscribe") {
-            const subId = `sub_wd_${++subSeq}`;
-            const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-            return Response.json({
+            const p = rpc.params as {
+              name: string;
+              arguments: Record<string, unknown>;
+              delivery: { mode: string; url: string; secret: string };
+              ttlMs: number;
+            };
+            expect(typeof p.name).toBe("string");
+            expect(typeof p.arguments).toBe("object");
+            expect(p.delivery.mode).toBe("webhook");
+            expect(typeof p.ttlMs).toBe("number");
+            const subId = `evs_wd_${++subSeq}`;
+            const refreshBefore = new Date(Date.now() + 6 * 24 * 60 * 60 * 1000).toISOString();
+            const resBody = {
               jsonrpc: "2.0",
               id: rpc.id,
-              result: { subscriptionId: subId, event: rpc.params?.event, expiresAt },
-            });
+              result: { id: subId, refreshBefore, resultType: "complete" },
+            };
+            if (subSeq > 1) {
+              return new Response(`event: message\ndata: ${JSON.stringify(resBody)}\n\n`, {
+                headers: { "content-type": "text/event-stream" },
+              });
+            }
+            return Response.json(resBody);
           }
           if (rpc.method === "events/unsubscribe") {
+            const p = rpc.params as {
+              name: string;
+              arguments: Record<string, unknown>;
+              delivery: { mode: string; url: string };
+            };
+            expect(typeof p.name).toBe("string");
+            expect(typeof p.arguments).toBe("object");
+            expect(p.delivery.mode).toBe("webhook");
+            expect(typeof p.delivery.url).toBe("string");
             return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { ok: true } });
           }
         }
@@ -253,6 +287,10 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
       { path: "index.ts", content: bundledIndex },
       { path: "src/schema.ts", content: readFileSync(join(appDir, "src/schema.ts"), "utf8") },
       { path: "migrations/0001_agent_bus.sql", content: readFileSync(join(appDir, "migrations/0001_agent_bus.sql"), "utf8") },
+      {
+        path: "migrations/0002_event_route_arguments.sql",
+        content: readFileSync(join(appDir, "migrations/0002_event_route_arguments.sql"), "utf8"),
+      },
       { path: "ui/index.html", content: readFileSync(join(appDir, "ui/index.html"), "utf8") },
       { path: "ui/main.tsx", content: readFileSync(join(appDir, "ui/main.tsx"), "utf8") },
       { path: "ui/style.css", content: readFileSync(join(appDir, "ui/style.css"), "utf8") },
@@ -302,11 +340,21 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
       apiKey,
       mcpSessionId,
       `tools.${appSlug}.routes.subscribe`,
-      { eventName: "tracker.issue.opened" },
+      {
+        eventName: "executor.app_event",
+        routeKey: "tracker:issue.opened",
+        arguments: { app: "tracker", event: "issue.opened" },
+      },
       nextRpcId++,
     );
     expect(sub.ok).toBe(true);
-    expect(sub.value).toMatchObject({ eventName: "tracker.issue.opened", status: "active", subscriptionId: "sub_wd_1" });
+    expect(sub.value).toMatchObject({
+      routeKey: "tracker:issue.opened",
+      eventName: "executor.app_event",
+      arguments: { app: "tracker", event: "issue.opened" },
+      status: "active",
+      subscriptionId: "evs_wd_1",
+    });
 
     const renewed = await callExecutorTool(
       mcpUrl,
@@ -318,6 +366,23 @@ describe("Live local Executor workerd runtime E2E (@sibylline-labs/agent-bus-exe
     );
     expect(renewed.ok).toBe(true);
     expect(renewed.value).toMatchObject({ checked: 1 });
+
+    const unsub = await callExecutorTool(
+      mcpUrl,
+      apiKey,
+      mcpSessionId,
+      `tools.${appSlug}.routes.unsubscribe`,
+      { routeKey: "tracker:issue.opened" },
+      nextRpcId++,
+    );
+    expect(unsub.ok).toBe(true);
+    expect(unsub.value).toMatchObject({ status: "unsubscribed", arguments: { app: "tracker", event: "issue.opened" } });
+    expect(mcpCalls.at(-1)?.method).toBe("events/unsubscribe");
+    expect(mcpCalls.at(-1)?.params).toMatchObject({
+      name: "executor.app_event",
+      arguments: { app: "tracker", event: "issue.opened" },
+      delivery: { mode: "webhook" },
+    });
 
     const wake = await callExecutorTool(
       mcpUrl,

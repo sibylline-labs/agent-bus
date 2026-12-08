@@ -30,7 +30,7 @@ import {
 const store = new FileCursorStore("./.agent-bus/cursor.json");
 
 const executor = new ExecutorEventsClient({
-  endpoint: "https://app.executor.sh/mcp",
+  endpoint: "https://mcp.executor.sh/mcp",
   token: process.env.EXECUTOR_TOKEN,
 });
 
@@ -43,7 +43,10 @@ const renewer = new SubscriptionRenewer({
   }),
 });
 
-await renewer.ensureSubscribed("tracker.issue.opened");
+await renewer.ensureSubscribed("executor.app_event", {
+  key: "linear:issue.create",
+  arguments: { app: "linear", event: "issue.create" },
+});
 
 const bus = connect({
   url: "https://api.sibylline.group",
@@ -63,6 +66,15 @@ const bridge = new LocalWakeBridge(bus, {
 
 await bridge.start();
 ```
+
+## Executor `2026-07-28` MCP Events Wire Contract
+
+`ExecutorEventsClient` targets `https://mcp.executor.sh/mcp` (or a custom local endpoint) and emits the `2026-07-28` MCP Events wire contract:
+
+- **Headers**: `MCP-Protocol-Version: 2026-07-28`, `MCP-Method: <method>`, `Accept: application/json, text/event-stream` (parses both JSON and `text/event-stream` SSE responses).
+- **`params._meta`**: `{ "io.modelcontextprotocol/protocolVersion": "2026-07-28" }`.
+- **`events/subscribe`**: sends `{ name, arguments, delivery: { mode: "webhook", url, secret }, ttlMs, _meta }` (while also accepting ergonomic aliases `event`, `filter`, `ttlSeconds`, and `delivery.type`), and normalizes both live `{ id, refreshBefore, resultType: "complete" }` and legacy `{ subscriptionId, expiresAt }` responses.
+- **`events/unsubscribe`**: sends `{ name, arguments, delivery: { mode: "webhook", url }, _meta }` (prefer passing the full route descriptor; passing a bare `subscriptionId` string is retained only as a legacy fallback).
 
 ## License
 

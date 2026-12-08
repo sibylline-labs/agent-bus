@@ -5,7 +5,7 @@
  * Subcommands:
  *   agent-bus listen --url <url> --machine <id> --pattern <pat> [--store <path>] [--json]
  *   agent-bus verify-webhook --secret <whsec_...> --id <id> --timestamp <sec> --signature <v1,...> [--body <json>]
- *   agent-bus renew --endpoint <url> --store <path> --webhook-url <url> --webhook-secret <whsec_...>
+ *   agent-bus renew [--endpoint <url>] --store <path> --webhook-url <url>
  *   agent-bus help
  *
  * Secrets may be supplied via environment variables (`AGENT_BUS_TOKEN`, `EXECUTOR_TOKEN`,
@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { connect } from "./client.js";
-import { ExecutorEventsClient, SubscriptionRenewer } from "./executor-events.js";
+import { DEFAULT_EXECUTOR_MCP_URL, ExecutorEventsClient, SubscriptionRenewer } from "./executor-events.js";
 import { parseExecutorWebhookDelivery, verifyStandardWebhook } from "./standard-webhooks.js";
 import { FileCursorStore } from "./store.js";
 import { LocalWakeBridge } from "./wake-bridge.js";
@@ -31,6 +31,7 @@ Commands:
 Environment variables:
   AGENT_BUS_URL            Default Olympus API URL (https://api.sibylline.group)
   AGENT_BUS_TOKEN          Olympus Bus bearer token or obl_ lease (never logged)
+  EXECUTOR_MCP_URL         Default Executor MCP endpoint (https://mcp.executor.sh/mcp)
   EXECUTOR_TOKEN           Optional Executor MCP bearer token (never logged)
   EXECUTOR_WEBHOOK_SECRET  Default whsec_ signing secret (never logged)
 `;
@@ -132,15 +133,15 @@ async function runRenew(argv: string[]): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
-      endpoint: { type: "string" },
+      endpoint: { type: "string", default: process.env.EXECUTOR_MCP_URL ?? DEFAULT_EXECUTOR_MCP_URL },
       store: { type: "string", default: "./.agent-bus/cursor.json" },
       "webhook-url": { type: "string" },
     },
     strict: true,
   });
   const secret = process.env.EXECUTOR_WEBHOOK_SECRET;
-  if (!values.endpoint || !values["webhook-url"] || !secret) {
-    process.stderr.write("error: --endpoint, --webhook-url, and EXECUTOR_WEBHOOK_SECRET env var are required\n");
+  if (!values["webhook-url"] || !secret) {
+    process.stderr.write("error: --webhook-url and EXECUTOR_WEBHOOK_SECRET env var are required\n");
     return 1;
   }
   const client = new ExecutorEventsClient({

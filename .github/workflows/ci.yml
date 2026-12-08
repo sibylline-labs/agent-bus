@@ -108,8 +108,14 @@ jobs:
       - run: bun run build
       - name: Dry-run npm publish (@sibylline-labs/agent-bus)
         working-directory: packages/agent-bus
-        run: npm publish --dry-run --ignore-scripts --tag ci-dry-run
+        run: |
+          npm pkg set "version=0.0.0-ci.${GITHUB_RUN_ID:-0}" --ignore-scripts
+          npm publish --dry-run --ignore-scripts --tag ci-dry-run
+          git checkout -- package.json
       - name: Dry-run npm publish (@sibylline-labs/agent-bus-executor-app)
         working-directory: packages/executor-app
-        run: npm publish --dry-run --ignore-scripts --tag ci-dry-run
+        run: |
+          npm pkg set "version=0.0.0-ci.${GITHUB_RUN_ID:-0}" --ignore-scripts
+          npm publish --dry-run --ignore-scripts --tag ci-dry-run
+          git checkout -- package.json
       - run: bun run test:package

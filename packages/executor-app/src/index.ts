@@ -17,14 +17,17 @@
 import {
   type App,
   type AppDefinition,
+  type JsonObject,
   array,
   boolean,
   defineApp,
   event,
+  json,
   mutation,
   number,
   object,
   query,
+  record,
   router,
   string,
 } from "apps";
@@ -55,7 +58,7 @@ export interface AgentBusExecutorAppConfig {
   readonly olympusUrl?: string;
   /** Organization bearer token (`sib_...`) or sandbox lease (`obl_...`). Kept in memory only. */
   readonly olympusToken?: string;
-  /** Executor MCP endpoint URL (default: `https://app.executor.sh/mcp`). */
+  /** Executor MCP endpoint URL (default: `https://mcp.executor.sh/mcp`). */
   readonly executorMcpUrl?: string;
   /** Optional Executor MCP bearer token. Kept in memory only. */
   readonly executorToken?: string;
@@ -83,7 +86,20 @@ interface RuntimeConfig {
 }
 
 const DEFAULT_OLYMPUS_URL = "https://api.sibylline.group";
-const DEFAULT_EXECUTOR_MCP_URL = "https://app.executor.sh/mcp";
+const DEFAULT_EXECUTOR_MCP_URL = "https://mcp.executor.sh/mcp";
+
+function parseArgumentsJson(raw: string | null | undefined): JsonObject {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as JsonObject;
+    }
+  } catch {
+    // Fallback to empty arguments object when legacy rows have invalid JSON.
+  }
+  return {};
+}
 
 function assertSafeUrl(raw: string, allowInsecureHttp: boolean, label: string): string {
   let parsed: URL;
@@ -141,6 +157,7 @@ export const listRoutes = query(
       .exec<{
         route_key: string;
         event_name: string;
+        arguments_json?: string;
         subscription_id: string;
         webhook_url: string;
         status: string;
@@ -152,6 +169,7 @@ export const listRoutes = query(
       .map((r) => ({
         routeKey: r.route_key,
         eventName: r.event_name,
+        arguments: parseArgumentsJson(r.arguments_json),
         subscriptionId: r.subscription_id,
         webhookUrl: r.webhook_url,
         status: r.status,
@@ -333,9 +351,11 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                 "Subscribe an Executor MCP Event (`2026-07-28`) to the org's Olympus Bus webhook and record its 7-day renewal schedule.",
               input: object({
                 eventName: string({ minLength: 3 }),
+                arguments: record(json()).optional(),
                 routeKey: string().optional(),
                 webhookUrl: string().optional(),
                 webhookSecret: string().optional(),
+                ttlMs: number().optional(),
                 ttlSeconds: number().optional(),
               }),
               output: EventRouteRecord,
@@ -348,24 +368,32 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               }
               const safeWebhookUrl = assertSafeUrl(targetWebhookUrl, runtime.allowInsecureHttp, "webhookUrl");
               const routeKey = input.routeKey ?? input.eventName;
+              const routeArgs: JsonObject = input.arguments ?? {};
+              const argumentsJson = JSON.stringify(routeArgs);
 
               // Perform external HTTP egress strictly outside SQLite transaction.
               const client = makeExecutorClient();
               const sub = await client.subscribe({
-                event: input.eventName,
-                delivery: { type: "webhook", url: safeWebhookUrl, secret: targetSecret },
-                ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
+                name: input.eventName,
+                arguments: routeArgs,
+                delivery: { mode: "webhook", url: safeWebhookUrl, secret: targetSecret },
+                ...(input.ttlMs !== undefined
+                  ? { ttlMs: input.ttlMs }
+                  : input.ttlSeconds !== undefined
+                    ? { ttlSeconds: input.ttlSeconds }
+                    : {}),
               });
 
-              const refreshBefore = computeRefreshBeforeIso(sub.expiresAt);
+              const refreshBefore = sub.refreshBefore ?? computeRefreshBeforeIso(sub.expiresAt);
               const updatedAt = nowIso();
 
               ctx.sql.transaction((tx) => {
                 tx.exec(
-                  `INSERT INTO event_routes (route_key, event_name, subscription_id, webhook_url, status, expires_at, refresh_before, updated_at)
-                   VALUES (?, ?, ?, ?, 'active', ?, ?, ?)
+                  `INSERT INTO event_routes (route_key, event_name, arguments_json, subscription_id, webhook_url, status, expires_at, refresh_before, updated_at)
+                   VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)
                    ON CONFLICT(route_key) DO UPDATE SET
                      event_name = excluded.event_name,
+                     arguments_json = excluded.arguments_json,
                      subscription_id = excluded.subscription_id,
                      webhook_url = excluded.webhook_url,
                      status = 'active',
@@ -374,6 +402,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                      updated_at = excluded.updated_at`,
                   routeKey,
                   input.eventName,
+                  argumentsJson,
                   sub.subscriptionId,
                   safeWebhookUrl,
                   sub.expiresAt,
@@ -397,6 +426,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               return {
                 routeKey,
                 eventName: input.eventName,
+                arguments: routeArgs,
                 subscriptionId: sub.subscriptionId,
                 webhookUrl: safeWebhookUrl,
                 status: "active",
@@ -418,6 +448,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                 .exec<{
                   route_key: string;
                   event_name: string;
+                  arguments_json?: string;
                   subscription_id: string;
                   webhook_url: string;
                   status: string;
@@ -428,9 +459,14 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                 .toArray();
               const existing = rows[0];
               if (!existing) throw new Error(`Unknown event route: ${routeKey}`);
+              const routeArgs = parseArgumentsJson(existing.arguments_json);
 
               // HTTP egress before SQLite write.
-              await makeExecutorClient().unsubscribe(existing.subscription_id);
+              await makeExecutorClient().unsubscribe({
+                name: existing.event_name,
+                arguments: routeArgs,
+                delivery: { mode: "webhook", url: existing.webhook_url },
+              });
 
               const updatedAt = nowIso();
               ctx.sql.transaction((tx) => {
@@ -456,6 +492,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               return {
                 routeKey: existing.route_key,
                 eventName: existing.event_name,
+                arguments: routeArgs,
                 subscriptionId: existing.subscription_id,
                 webhookUrl: existing.webhook_url,
                 status: "unsubscribed",
@@ -471,7 +508,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
           renewDue: mutation(
             {
               description:
-                "Proactively renew active Executor MCP Event subscriptions approaching their 7-day expiry (make-before-break).",
+                "Proactively renew active Executor MCP Event subscriptions approaching their 7-day expiry.",
               input: object({ force: boolean().default(false) }),
               output: RenewalSummary,
             },
@@ -483,11 +520,14 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                 .exec<{
                   route_key: string;
                   event_name: string;
+                  arguments_json?: string;
                   subscription_id: string;
                   webhook_url: string;
                   expires_at: string;
                   refresh_before: string;
-                }>("SELECT route_key, event_name, subscription_id, webhook_url, expires_at, refresh_before FROM event_routes WHERE status = 'active'")
+                }>(
+                  "SELECT route_key, event_name, arguments_json, subscription_id, webhook_url, expires_at, refresh_before FROM event_routes WHERE status = 'active'",
+                )
                 .toArray();
 
               const client = makeExecutorClient();
@@ -495,6 +535,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               const renewed: {
                 routeKey: string;
                 eventName: string;
+                arguments: JsonObject;
                 subscriptionId: string;
                 webhookUrl: string;
                 status: string;
@@ -507,13 +548,14 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               for (const row of active) {
                 const refreshMs = Date.parse(row.refresh_before);
                 if (!force && !Number.isNaN(refreshMs) && refreshMs > nowMs) continue;
+                const routeArgs = parseArgumentsJson(row.arguments_json);
                 try {
-                  // Make-before-break: subscribe replacement before unsubscribing old id.
                   const fresh = await client.subscribe({
-                    event: row.event_name,
-                    delivery: { type: "webhook", url: row.webhook_url, secret: runtime.webhookSecret },
+                    name: row.event_name,
+                    arguments: routeArgs,
+                    delivery: { mode: "webhook", url: row.webhook_url, secret: runtime.webhookSecret },
                   });
-                  const refreshBefore = computeRefreshBeforeIso(fresh.expiresAt);
+                  const refreshBefore = fresh.refreshBefore ?? computeRefreshBeforeIso(fresh.expiresAt);
                   const updatedAt = nowIso();
                   const delivId = `ren_${crypto.randomUUID()}`;
 
@@ -535,17 +577,10 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                     );
                   });
 
-                  if (fresh.subscriptionId !== row.subscription_id) {
-                    try {
-                      await client.unsubscribe(row.subscription_id);
-                    } catch {
-                      // Best-effort cleanup after replacement is persisted.
-                    }
-                  }
-
                   renewed.push({
                     routeKey: row.route_key,
                     eventName: row.event_name,
+                    arguments: routeArgs,
                     subscriptionId: fresh.subscriptionId,
                     webhookUrl: row.webhook_url,
                     status: "active",
