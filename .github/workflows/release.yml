@@ -137,13 +137,13 @@ jobs:
       - name: Stamp version and publish
         working-directory: packages/agent-bus
         run: |
-          npm pkg set version="${TAG#v}" --ignore-scripts
-          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
-          npm publish --dry-run --ignore-scripts --tag "$dist"
           if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
             echo "@sibylline-labs/agent-bus@${TAG#v} is already published"
             exit 0
           fi
+          npm pkg set version="${TAG#v}" --ignore-scripts
+          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
+          npm publish --dry-run --ignore-scripts --tag "$dist"
           npm publish --access public --ignore-scripts --tag "$dist"
 
   npm-executor-app:
@@ -183,11 +183,32 @@ jobs:
       - name: Stamp version and publish
         working-directory: packages/executor-app
         run: |
-          npm pkg set version="${TAG#v}" --ignore-scripts
-          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
-          npm publish --dry-run --ignore-scripts --tag "$dist"
           if [[ "$(npm view --ignore-scripts "@sibylline-labs/agent-bus-executor-app@${TAG#v}" version 2>/dev/null || true)" == "${TAG#v}" ]]; then
             echo "@sibylline-labs/agent-bus-executor-app@${TAG#v} is already published"
             exit 0
           fi
+          npm pkg set version="${TAG#v}" --ignore-scripts
+          if [[ "$PRERELEASE" == true ]]; then dist=next; else dist=latest; fi
+          npm publish --dry-run --ignore-scripts --tag "$dist"
           npm publish --access public --ignore-scripts --tag "$dist"
+
+  github-release:
+    name: publish GitHub release
+    needs: [plan, verify, npm-client, npm-executor-app]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - name: Create GitHub release if absent
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "GitHub release $TAG already exists"
+            exit 0
+          fi
+          flags=(--target "${{ github.sha }}" --generate-notes)
+          if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "$TAG" --repo "${{ github.repository }}" "${flags[@]}"
