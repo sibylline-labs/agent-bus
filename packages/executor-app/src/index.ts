@@ -27,6 +27,7 @@ import {
   type SecretsMethod,
   type SqlReader,
   array,
+  bearer,
   boolean,
   defineApp,
   defineProvider,
@@ -34,6 +35,7 @@ import {
   json,
   mutation,
   number,
+  oauth2,
   object,
   plain,
   query,
@@ -149,6 +151,36 @@ export function createAgentBusProvider(hosts: readonly string[] = DEFAULT_PROVID
 }
 
 export const AGENT_BUS_PROVIDER: AgentBusProvider = createAgentBusProvider();
+
+export const DEFAULT_EXECUTOR_MCP_HOSTS = ["mcp.executor.sh"] as const;
+
+/**
+ * Create the Executor `defineProvider` OAuth 2.1 declaration for `https://mcp.executor.sh/mcp`.
+ *
+ * Uses RFC 9728 / RFC 8414 discovery with `offline_access` so Executor handles PKCE sign-in,
+ * automatic refresh tokens, and host-scoped `Authorization: Bearer` handle substitution on
+ * `events/subscribe` and `events/unsubscribe` without any manual static bearer token.
+ */
+export function createExecutorMcpProvider(
+  discoverUrl: string = DEFAULT_EXECUTOR_MCP_URL,
+  hosts: readonly string[] = DEFAULT_EXECUTOR_MCP_HOSTS,
+) {
+  return defineProvider({
+    name: "Executor MCP",
+    hosts: [...hosts],
+    auth: {
+      oauth: oauth2({
+        discover: discoverUrl,
+        scopes: ["mcp", "offline_access"],
+        request: ({ access_token }) => bearer(access_token),
+      }),
+    },
+  });
+}
+
+export const EXECUTOR_MCP_PROVIDER = createExecutorMcpProvider();
+export type ExecutorMcpProvider = typeof EXECUTOR_MCP_PROVIDER;
+export type ExecutorMcpAccount = AccountOf<ExecutorMcpProvider>;
 
 export interface AgentBusExecutorAppConfig {
   /** Base Olympus API URL fallback (default: `https://api.sibylline.group`). */
@@ -344,6 +376,7 @@ export type AgentBusAppRequirements = {
   readonly app: {
     readonly accounts: {
       readonly agentBus: ReturnType<AgentBusProvider["many"]>;
+      readonly executorMcp: ReturnType<ExecutorMcpProvider["many"]>;
     };
   };
   readonly events: typeof AGENT_BUS_EVENTS;
@@ -351,7 +384,11 @@ export type AgentBusAppRequirements = {
 export type AgentBusExecutorApp = App<AgentBusAppRequirements, AppDefinition<AgentBusAppRequirements>>;
 
 function makeGetConfigQuery(
-  hydrate: (sql: SqlReader, accounts: readonly AgentBusAccount[]) => ResolvedConfig,
+  hydrate: (
+    sql: SqlReader,
+    accounts: readonly AgentBusAccount[],
+    executorMcpAccounts?: readonly ExecutorMcpAccount[],
+  ) => ResolvedConfig,
 ) {
   return query(
     {
@@ -359,7 +396,8 @@ function makeGetConfigQuery(
       input: object({}),
       output: BusConfigView,
     },
-    async (ctx: QueryContext<AgentBusAppRequirements>) => toConfigView(hydrate(ctx.sql, ctx.app.accounts.agentBus)),
+    async (ctx: QueryContext<AgentBusAppRequirements>) =>
+      toConfigView(hydrate(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp)),
   );
 }
 
@@ -374,8 +412,20 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
     initialConfig.providerHosts && initialConfig.providerHosts.length > 0
       ? createAgentBusProvider(initialConfig.providerHosts)
       : AGENT_BUS_PROVIDER;
+  const executorMcpProvider =
+    initialConfig.executorMcpUrl || (initialConfig.providerHosts && initialConfig.providerHosts.length > 0)
+      ? createExecutorMcpProvider(
+          initialConfig.executorMcpUrl ?? DEFAULT_EXECUTOR_MCP_URL,
+          initialConfig.providerHosts && initialConfig.providerHosts.length > 0
+            ? initialConfig.providerHosts
+            : DEFAULT_EXECUTOR_MCP_HOSTS,
+        )
+      : EXECUTOR_MCP_PROVIDER;
 
-  const resolveAccountFields = (accounts: readonly AgentBusAccount[]): ResolvedAccountFields => {
+  const resolveAccountFields = (
+    accounts: readonly AgentBusAccount[],
+    executorMcpAccounts: readonly ExecutorMcpAccount[] = [],
+  ): ResolvedAccountFields => {
     let olympusToken = nonEmptySecret(initialConfig.olympusToken);
     let webhookSecret = nonEmptySecret(initialConfig.webhookSecret);
     let executorToken = nonEmptySecret(initialConfig.executorToken);
@@ -383,7 +433,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
     let executorMcpUrl = nonEmptyTrimmed(initialConfig.executorMcpUrl);
     let webhookUrl = nonEmptyTrimmed(initialConfig.webhookUrl);
 
-    for (const account of accounts) {
+    for (const account of accounts ?? []) {
       const f = account.fields;
       const acctOlympusToken = nonEmptySecret(f.olympusToken);
       const acctWebhookSecret = nonEmptySecret(f.webhookSecret);
@@ -400,6 +450,11 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
       if (acctWebhookUrl !== null) webhookUrl = acctWebhookUrl;
     }
 
+    for (const oauthAccount of executorMcpAccounts ?? []) {
+      const accessToken = nonEmptySecret(oauthAccount.fields.access_token);
+      if (accessToken !== null) executorToken = accessToken;
+    }
+
     return {
       olympusToken,
       webhookSecret,
@@ -410,8 +465,12 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
     };
   };
 
-  const hydrateConfig = (sql: SqlReader, accounts: readonly AgentBusAccount[]): ResolvedConfig => {
-    const creds = resolveAccountFields(accounts);
+  const hydrateConfig = (
+    sql: SqlReader,
+    accounts: readonly AgentBusAccount[],
+    executorMcpAccounts: readonly ExecutorMcpAccount[] = [],
+  ): ResolvedConfig => {
+    const creds = resolveAccountFields(accounts, executorMcpAccounts);
     const rows = sql
       .exec<{
         olympus_url: string;
@@ -466,6 +525,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
     app: {
       accounts: {
         agentBus: provider.many(),
+        executorMcp: executorMcpProvider.many(),
       },
     },
     events: AGENT_BUS_EVENTS,
@@ -488,7 +548,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
           },
           async (ctx, input) => {
             return ctx.sql.transaction((tx) => {
-              const current = hydrateConfig(tx, ctx.app.accounts.agentBus);
+              const current = hydrateConfig(tx, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
               const allowHttp = input.allowInsecureHttp ?? current.allowInsecureHttp;
               const nextOlympusUrl = assertSafeUrl(
                 input.olympusUrl !== undefined ? input.olympusUrl : current.olympusUrl,
@@ -527,7 +587,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
                 updatedAt,
               );
 
-              return toConfigView(hydrateConfig(tx, ctx.app.accounts.agentBus));
+              return toConfigView(hydrateConfig(tx, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp));
             });
           },
         ),
@@ -551,7 +611,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: EventRouteRecord,
           },
           async (ctx, input) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             const targetWebhookUrl = input.webhookUrl ?? cfg.webhookUrl;
             const targetSecret = cfg.webhookSecret;
             if (!targetWebhookUrl || !targetSecret) {
@@ -640,7 +700,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: EventRouteRecord,
           },
           async (ctx, { routeKey }) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             const rows = ctx.sql
               .exec<{
                 route_key: string;
@@ -710,7 +770,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: RenewalSummary,
           },
           async (ctx, { force }) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             if (!cfg.webhookSecret) {
               throw new Error("Link an Agent Bus app account with webhookSecret before renewing subscriptions.");
             }
@@ -815,7 +875,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: WakeDeliveryResult,
           },
           async (ctx, input) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             if (!cfg.olympusToken) {
               throw new Error("Link an Agent Bus app account with olympusToken before publishing channel wakes.");
             }
@@ -909,7 +969,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: WakeDeliveryResult,
           },
           async (ctx, input) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             if (!cfg.olympusToken) {
               throw new Error("Link an Agent Bus app account with olympusToken before publishing context notices.");
             }
@@ -998,7 +1058,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             output: WebhookVerifyResult,
           },
           async (ctx, input) => {
-            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus);
+            const cfg = hydrateConfig(ctx.sql, ctx.app.accounts.agentBus, ctx.app.accounts.executorMcp);
             const activeSecret = cfg.webhookSecret;
             if (!activeSecret) {
               return { verified: false, reason: "no_secret" };
