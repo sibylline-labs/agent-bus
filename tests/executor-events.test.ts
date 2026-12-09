@@ -50,6 +50,9 @@ describe("ExecutorEventsClient (2026-07-28) and SubscriptionRenewer", () => {
         expect((body.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/protocolVersion"]).toBe(
           MCP_EVENTS_PROTOCOL_VERSION,
         );
+        expect(
+          (body.params?._meta as Record<string, unknown> | undefined)?.["io.modelcontextprotocol/clientCapabilities"],
+        ).toEqual({ extensions: { "io.modelcontextprotocol/events": {} } });
 
         recordedCalls.push({ method: body.method, headers, params: body.params ?? {} });
 
@@ -188,7 +191,10 @@ describe("ExecutorEventsClient (2026-07-28) and SubscriptionRenewer", () => {
       arguments: { app: "linear", event: "issue.create" },
       delivery: { mode: "webhook", url: webhookUrl, secret },
       ttlMs: 86_400_000,
-      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+      },
     });
 
     const listed = await client.listSubscriptions();
@@ -207,7 +213,10 @@ describe("ExecutorEventsClient (2026-07-28) and SubscriptionRenewer", () => {
       name: "executor.app_event",
       arguments: { app: "linear", event: "issue.create" },
       delivery: { mode: "webhook", url: webhookUrl },
-      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+      },
     });
 
     // Legacy server response shape compatibility
@@ -296,7 +305,10 @@ describe("ExecutorEventsClient (2026-07-28) and SubscriptionRenewer", () => {
       name: "executor.app_event",
       arguments: { app: "linear", event: "issue.create" },
       delivery: { mode: "webhook", url: url1 },
-      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+      },
     });
     expect(activeSubs.size).toBe(1);
     expect([...activeSubs.values()][0]?.id).toBe("evs_2");

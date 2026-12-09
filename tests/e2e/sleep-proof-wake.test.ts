@@ -406,7 +406,10 @@ describe("Live E2E: Sleep-proof Executor MCP Events -> Olympus Bus -> Local Agen
       name: "tracker.issue.opened",
       arguments: {},
       delivery: { mode: "webhook", url: webhookUrl },
-      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+      _meta: {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+      },
     });
 
     await bridge2.stop();
