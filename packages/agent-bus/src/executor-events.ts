@@ -244,11 +244,16 @@ export class ExecutorEventsClient {
         typeof params._meta === "object" && params._meta !== null && !Array.isArray(params._meta)
           ? (params._meta as Record<string, unknown>)
           : {};
+      const existingCapabilities = existingMeta["io.modelcontextprotocol/clientCapabilities"];
       const wireParams: Record<string, unknown> = {
         ...params,
         _meta: {
           ...existingMeta,
           "io.modelcontextprotocol/protocolVersion": MCP_EVENTS_PROTOCOL_VERSION,
+          "io.modelcontextprotocol/clientCapabilities":
+            typeof existingCapabilities === "object" && existingCapabilities !== null && !Array.isArray(existingCapabilities)
+              ? existingCapabilities
+              : { extensions: { "io.modelcontextprotocol/events": {} } },
         },
       };
 

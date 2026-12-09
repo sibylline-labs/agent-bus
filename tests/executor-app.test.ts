@@ -532,7 +532,10 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
         name: "executor.app_event",
         arguments: { app: "tracker", event: "issue.opened" },
         delivery: { mode: "webhook", url: webhookUrl },
-        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28" },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+        },
       },
     });
 
