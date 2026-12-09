@@ -71,7 +71,7 @@ const APP_FILES = [
   { path: "migrations/0002_event_route_arguments.sql", content: MIGRATION_0002_SQL },
 ] as const;
 
-const EMPTY_ACCOUNTS: ResolvedAccountsInput = { app: { agentBus: [] }, user: {} };
+const EMPTY_ACCOUNTS: ResolvedAccountsInput = { app: { agentBus: [], executorMcp: [] }, user: {} };
 
 async function runMigrate(handler: ReturnType<typeof createAppHandler>, storage: AppSqlStorage): Promise<void> {
   const res = await handler(
@@ -102,6 +102,20 @@ async function readRequirements(handler: ReturnType<typeof createAppHandler>): P
               readonly plain?: readonly string[];
               readonly raw?: readonly string[];
               readonly fields: Record<string, unknown>;
+            };
+          };
+        };
+      };
+      readonly executorMcp: {
+        readonly cardinality: string;
+        readonly definition: {
+          readonly name: string;
+          readonly hosts?: readonly string[];
+          readonly auth: {
+            readonly oauth: {
+              readonly type: string;
+              readonly discover: string;
+              readonly scopes?: readonly string[];
             };
           };
         };
@@ -155,6 +169,7 @@ function makeLinkedAccounts(
     readonly webhookUrl?: string;
   },
   id = "acc_agent_bus_1",
+  oauth?: { readonly definition: Record<string, unknown>; readonly accessToken: string },
 ): ResolvedAccountsInput {
   return {
     app: {
@@ -166,6 +181,16 @@ function makeLinkedAccounts(
           fields,
         },
       ],
+      executorMcp: oauth
+        ? [
+            {
+              id: "acc_executor_mcp_1",
+              provider: oauth.definition as never,
+              method: "oauth",
+              fields: { access_token: oauth.accessToken },
+            },
+          ]
+        : [],
     },
     user: {},
   };
@@ -321,6 +346,12 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
       "webhookUrl",
     ]);
     expect(reqs.accounts.app.agentBus.definition.auth.credentials.raw).toEqual(["webhookSecret"]);
+    expect(reqs.accounts.app.executorMcp.cardinality).toBe("many");
+    expect(reqs.accounts.app.executorMcp.definition.name).toBe("Executor MCP");
+    expect(reqs.accounts.app.executorMcp.definition.hosts).toEqual(["mcp.executor.sh"]);
+    expect(reqs.accounts.app.executorMcp.definition.auth.oauth.type).toBe("oauth2");
+    expect(reqs.accounts.app.executorMcp.definition.auth.oauth.discover).toBe("https://mcp.executor.sh/mcp");
+    expect(reqs.accounts.app.executorMcp.definition.auth.oauth.scopes).toEqual(["mcp", "offline_access"]);
 
     // Assert zero secret fields in tool input schemas
     const tools = await readToolCatalog(handler);
@@ -610,8 +641,25 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
     expect(sub.value).toMatchObject({ routeKey: "cold:route", webhookUrl, status: "active" });
     expect(mcpCalls.at(-1)?.auth).toBe(`Bearer ${executorToken}`);
 
+    const oauthAccessToken = ["oauth", "executormcptoken9876"].join("_");
+    const oauthOnlyAccounts = makeLinkedAccounts(
+      reqs.accounts.app.agentBus.definition,
+      { olympusToken, webhookSecret: secret },
+      "acc_agent_bus_oauth",
+      { definition: reqs.accounts.app.executorMcp.definition, accessToken: oauthAccessToken },
+    );
+    const oauthSub = await invokeTool(
+      isolateB,
+      storage,
+      "routes.subscribe",
+      { eventName: "executor.app_event", routeKey: "oauth:route", arguments: { app: "mandate" } },
+      oauthOnlyAccounts,
+    );
+    expect(oauthSub.value).toMatchObject({ routeKey: "oauth:route", status: "active" });
+    expect(mcpCalls.at(-1)?.auth).toBe(`Bearer ${oauthAccessToken}`);
+
     const renew = await invokeTool(isolateB, storage, "routes.renewDue", { force: true }, linkedAccounts);
-    expect(renew.value).toMatchObject({ checked: 1, failed: [] });
+    expect(renew.value).toMatchObject({ checked: 2, failed: [] });
 
     const wake = await invokeTool(
       isolateB,
@@ -656,7 +704,7 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
       updatedAt: "2026-12-08T12:00:00.000Z",
     });
     const unlinkedRoutes = await invokeTool(isolateC, storage, "routes.list", { limit: 10 }, EMPTY_ACCOUNTS);
-    expect((unlinkedRoutes.value as unknown[]).length).toBe(1);
+    expect((unlinkedRoutes.value as unknown[]).length).toBe(2);
 
     const unlinkedSub = await invokeToolRaw(
       isolateC,
