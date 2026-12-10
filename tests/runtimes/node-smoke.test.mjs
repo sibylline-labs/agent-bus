@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   BUS_ENVELOPE_SCHEMA,
@@ -82,5 +82,26 @@ describe("Node runtime smoke (@sibylline-labs/agent-bus)", () => {
     const parsedCli = JSON.parse(cliOut);
     assert.equal(parsedCli.ok, true);
     assert.equal(parsedCli.delivery.kind, "event");
+
+    for (const sub of ["listen", "verify-webhook", "renew"]) {
+      for (const flag of ["--help", "-h"]) {
+        const helpRes = spawnSync(process.execPath, ["packages/agent-bus/dist/cli.js", sub, flag], {
+          encoding: "utf8",
+        });
+        assert.equal(helpRes.status, 0);
+        assert.ok(helpRes.stdout.includes(`Usage: agent-bus ${sub}`));
+        assert.equal(helpRes.stderr, "");
+      }
+    }
+
+    const leaseToken = ["obl", "01J00000000000000000000001", "N".repeat(43)].join("_");
+    const oblRes = spawnSync(process.execPath, ["packages/agent-bus/dist/cli.js", "listen"], {
+      env: { ...process.env, AGENT_BUS_TOKEN: leaseToken },
+      encoding: "utf8",
+    });
+    assert.equal(oblRes.status, 1);
+    assert.ok(oblRes.stderr.includes("obl_"));
+    assert.ok(oblRes.stderr.includes("sib_"));
+    assert.ok(!oblRes.stderr.includes(leaseToken));
   });
 });

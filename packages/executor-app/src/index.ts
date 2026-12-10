@@ -265,6 +265,29 @@ function assertSafeUrl(rawUrl: string, allowInsecureHttp: boolean, label: string
   return parsed.toString().replace(/\/+$/, "");
 }
 
+const PROBLEM_CODE_RE = /^[a-z0-9_.-]{1,64}$/i;
+const PROBLEM_BODY_MAX_CHARS = 65_536;
+
+function parseProblemCode(body: string): string | undefined {
+  if (body.length === 0 || body.length > PROBLEM_BODY_MAX_CHARS) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const code = (parsed as { readonly code?: unknown }).code;
+    if (typeof code !== "string" || !PROBLEM_CODE_RE.test(code)) return undefined;
+    return refuseSecretPrefixes(code).ok ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatPublishRefusal(action: string, httpStatus: number, respText: string): string {
+  const code = parseProblemCode(respText);
+  return code
+    ? `Olympus refused ${action} with HTTP ${httpStatus} (${code})`
+    : `Olympus refused ${action} with HTTP ${httpStatus}`;
+}
+
 function toConfigView(cfg: ResolvedConfig) {
   return {
     olympusUrl: cfg.olympusUrl,
@@ -924,7 +947,7 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
             const status = resp.ok ? (input.delivery === "queue" ? "queued" : "delivered") : "failed";
             const detail = resp.ok
               ? `Published ${input.kind} (${input.delivery}) HTTP ${resp.status}`
-              : `Olympus refused publish with HTTP ${resp.status}: ${respText.slice(0, 160)}`;
+              : formatPublishRefusal("publish", resp.status, respText);
             const createdAt = nowIso();
 
             ctx.sql.transaction((tx) => {
@@ -1007,10 +1030,11 @@ export function createAgentBusExecutorApp(initialConfig: AgentBusExecutorAppConf
               },
               body: JSON.stringify(payload),
             });
+            const respText = await resp.text();
             const status = resp.ok ? "delivered" : "failed";
             const detail = resp.ok
               ? `Posted passive duck.context HTTP ${resp.status}`
-              : `Olympus refused duck.context with HTTP ${resp.status}`;
+              : formatPublishRefusal("duck.context", resp.status, respText);
             const createdAt = nowIso();
 
             ctx.sql.transaction((tx) => {

@@ -18,6 +18,7 @@ import {
   type BusChannelMessage,
   type BusSessionRuntime,
   type BusSessionState,
+  LEASE_PREFIX,
   refuseSecretPrefixes,
 } from "./channel.js";
 import {
@@ -131,7 +132,8 @@ export const BACKOFF_CAP_MS = 30_000;
 export const DEFAULT_LIVENESS_BOUND_MS = 45_000;
 export const DEFAULT_PING_INTERVAL_MS = 20_000;
 const TERMINAL_REFUSALS = new Set([401, 403]);
-const PROBLEM_CODE_RE = /^[a-z0-9_.-]{1,64}$/;
+const PROBLEM_CODE_RE = /^[a-z0-9_.-]{1,64}$/i;
+const PROBLEM_BODY_MAX_CHARS = 65_536;
 const UTF8 = new TextEncoder();
 
 export function defaultBackoffMs(attempt: number, random: () => number = Math.random): number {
@@ -140,9 +142,13 @@ export function defaultBackoffMs(attempt: number, random: () => number = Math.ra
 }
 
 function parseProblemCode(body: string): string | undefined {
+  if (body.length === 0 || body.length > PROBLEM_BODY_MAX_CHARS) return undefined;
   try {
-    const parsed = JSON.parse(body) as { code?: unknown };
-    return typeof parsed?.code === "string" && PROBLEM_CODE_RE.test(parsed.code) ? parsed.code : undefined;
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    const code = (parsed as { readonly code?: unknown }).code;
+    if (typeof code !== "string" || !PROBLEM_CODE_RE.test(code)) return undefined;
+    return refuseSecretPrefixes(code).ok ? code : undefined;
   } catch {
     return undefined;
   }
@@ -269,10 +275,18 @@ export class AgentBusClient {
     this.options.onStateChange?.(next);
   }
 
-  /** Start connecting and resolve once the first `hello` frame completes (or reject on terminal refusal/disconnect). */
+  private isLeaseToken(): boolean {
+    return this.options.token.startsWith(LEASE_PREFIX);
+  }
+
+  /**
+   * Start connecting and resolve once the session is ready: on WebSocket `open` for `obl_`
+   * channel leases (which receive no `hello` frame), or once the first `hello` frame and
+   * initial replay settle for member tokens. Rejects on terminal refusal or disconnect.
+   */
   connect(): Promise<void> {
     this.stopped = false;
-    if (this.connectionState === "connected" && this.lastHello !== null) {
+    if (this.connectionState === "connected" && (this.isLeaseToken() || this.lastHello !== null)) {
       return Promise.resolve();
     }
     if (this.connectionState === "refused") {
@@ -582,6 +596,9 @@ export class AgentBusClient {
       this.lastFrameAt = this.now();
       this.setState("connected");
       this.startLivenessTimers(sock, gen);
+      if (this.isLeaseToken()) {
+        this.resolveConnectWaiters();
+      }
     };
 
     sock.addEventListener("open", markOpen);

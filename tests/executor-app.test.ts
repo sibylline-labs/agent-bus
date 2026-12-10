@@ -233,6 +233,8 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
   let baseUrl = "";
   let subCounter = 0;
   let nextPublishStatus = 202;
+  let nextPublishBody: string | Record<string, unknown> | null = null;
+  let nextPublishContentType: string | null = null;
   const publishedBodies: unknown[] = [];
   const publishedAuthHeaders: (string | null)[] = [];
   const mcpCalls: { method: string; auth: string | null; params: Record<string, unknown> }[] = [];
@@ -291,6 +293,18 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
         if (url.pathname === "/v1/bus/publish" && req.method === "POST") {
           publishedAuthHeaders.push(req.headers.get("authorization"));
           publishedBodies.push(await req.json());
+          if (typeof nextPublishBody === "string") {
+            return new Response(nextPublishBody, {
+              status: nextPublishStatus,
+              headers: { "content-type": nextPublishContentType ?? "text/plain" },
+            });
+          }
+          if (nextPublishBody !== null) {
+            return new Response(JSON.stringify(nextPublishBody), {
+              status: nextPublishStatus,
+              headers: { "content-type": nextPublishContentType ?? "application/problem+json" },
+            });
+          }
           return Response.json({ ok: nextPublishStatus < 300 }, { status: nextPublishStatus });
         }
         return new Response("not found", { status: 404 });
@@ -760,5 +774,142 @@ describe("@sibylline-labs/agent-bus-executor-app tools and SQLite invariants", (
 
     freshDb.close();
     db.close();
+  });
+
+  // admits: integration: non-2xx POST /v1/bus/publish refusals through apps/host must surface validated RFC 7807 problem+json codes in channel.postContext and channel.sendWake without echoing raw upstream bodies or secret-prefixed values into responses or SQLite deliveries.
+  it("surfaces safe problem+json refusal codes in channel.postContext and channel.sendWake without echoing raw bodies or tokens", async () => {
+    const db = new Database(":memory:");
+    const storage = createSqliteStorage(db);
+    const olympusToken = ["sib", "refusaldetailtoken123"].join("_");
+    const leakedSecret = ["sib", "neverechoedsecret9876"].join("_");
+    const nowMs = Date.parse("2026-12-10T00:00:00.000Z");
+
+    const handler = createAppHandler(
+      createAgentBusExecutorApp({
+        olympusUrl: baseUrl,
+        olympusToken,
+        allowInsecureHttp: true,
+        now: () => nowMs,
+      }),
+    );
+    await runMigrate(handler, storage);
+
+    try {
+      // RFC 7807 problem+json refusal on postContext surfaces `(member_required)`.
+      nextPublishStatus = 403;
+      nextPublishContentType = "application/problem+json";
+      nextPublishBody = {
+        type: "urn:hera:error:member_required",
+        title: "Forbidden",
+        status: 403,
+        code: "member_required",
+        detail: "Raw upstream prose that must not be echoed",
+      };
+      const ctxRefused = await invokeTool(handler, storage, "channel.postContext", {
+        to: "repo:acme/web",
+        body: "Passive context probe",
+      });
+      expect(ctxRefused.value).toMatchObject({
+        status: "failed",
+        httpStatus: 403,
+        detail: "Olympus refused duck.context with HTTP 403 (member_required)",
+      });
+
+      // RFC 7807 problem+json refusal on sendWake surfaces `(scope_denied)` and drops raw body.
+      nextPublishStatus = 403;
+      nextPublishContentType = "application/problem+json";
+      nextPublishBody = {
+        type: "urn:hera:error:scope_denied",
+        title: "Forbidden",
+        status: 403,
+        code: "scope_denied",
+        detail: `Should never appear: ${leakedSecret}`,
+      };
+      const wakeRefused = await invokeTool(handler, storage, "channel.sendWake", {
+        to: "agent:planner",
+        body: "Wake probe",
+        kind: "agent.nudge",
+        delivery: "queue",
+      });
+      expect(wakeRefused.value).toMatchObject({
+        status: "failed",
+        httpStatus: 403,
+        detail: "Olympus refused publish with HTTP 403 (scope_denied)",
+      });
+
+      // Mixed-case safe code (`/^[a-z0-9_.-]{1,64}$/i`) is preserved.
+      nextPublishStatus = 429;
+      nextPublishContentType = "application/problem+json";
+      nextPublishBody = { code: "Rate_Limited.v2", status: 429 };
+      const rateLimited = await invokeTool(handler, storage, "channel.postContext", {
+        to: "repo:acme/web",
+        body: "Rate limit probe",
+      });
+      expect(rateLimited.value).toMatchObject({
+        status: "failed",
+        httpStatus: 429,
+        detail: "Olympus refused duck.context with HTTP 429 (Rate_Limited.v2)",
+      });
+
+      // Non-JSON raw upstream body echoing a token is never reflected in detail or SQLite.
+      nextPublishStatus = 502;
+      nextPublishContentType = "text/plain";
+      nextPublishBody = `upstream proxy error echoing ${leakedSecret}`;
+      const rawWake = await invokeTool(handler, storage, "channel.sendWake", {
+        to: "agent:planner",
+        body: "Raw error probe",
+      });
+      expect(rawWake.value).toMatchObject({
+        status: "failed",
+        httpStatus: 502,
+        detail: "Olympus refused publish with HTTP 502",
+      });
+      const rawCtx = await invokeTool(handler, storage, "channel.postContext", {
+        to: "repo:acme/web",
+        body: "Raw ctx probe",
+      });
+      expect(rawCtx.value).toMatchObject({
+        status: "failed",
+        httpStatus: 502,
+        detail: "Olympus refused duck.context with HTTP 502",
+      });
+
+      // Hostile JSON carrying a secret-prefixed or unsafe `code` is suppressed.
+      nextPublishStatus = 403;
+      nextPublishContentType = "application/problem+json";
+      nextPublishBody = { code: leakedSecret };
+      const secretCodeWake = await invokeTool(handler, storage, "channel.sendWake", {
+        to: "agent:planner",
+        body: "Secret code probe",
+      });
+      expect(secretCodeWake.value).toMatchObject({
+        status: "failed",
+        httpStatus: 403,
+        detail: "Olympus refused publish with HTTP 403",
+      });
+
+      nextPublishBody = { code: "unsafe code with spaces!" };
+      const unsafeCodeCtx = await invokeTool(handler, storage, "channel.postContext", {
+        to: "repo:acme/web",
+        body: "Unsafe code probe",
+      });
+      expect(unsafeCodeCtx.value).toMatchObject({
+        status: "failed",
+        httpStatus: 403,
+        detail: "Olympus refused duck.context with HTTP 403",
+      });
+
+      const deliveriesJson = JSON.stringify(db.query("SELECT detail FROM deliveries").all());
+      expect(deliveriesJson).toContain("(member_required)");
+      expect(deliveriesJson).toContain("(scope_denied)");
+      expect(deliveriesJson).not.toContain(leakedSecret);
+      expect(deliveriesJson).not.toContain("Raw upstream prose");
+      expect(deliveriesJson).not.toContain("upstream proxy error");
+    } finally {
+      nextPublishStatus = 202;
+      nextPublishBody = null;
+      nextPublishContentType = null;
+      db.close();
+    }
   });
 });
