@@ -14,6 +14,7 @@
 
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
+import { LEASE_PREFIX } from "./channel.js";
 import { connect } from "./client.js";
 import { DEFAULT_EXECUTOR_MCP_URL, ExecutorEventsClient, SubscriptionRenewer } from "./executor-events.js";
 import { parseExecutorWebhookDelivery, verifyStandardWebhook } from "./standard-webhooks.js";
@@ -28,13 +29,74 @@ Commands:
   renew           Run a proactive 7-day renewal pass over stored Executor MCP Event subscriptions
   help            Show this usage text
 
+Run 'agent-bus <command> --help' for subcommand options.
+
 Environment variables:
   AGENT_BUS_URL            Default Olympus API URL (https://api.sibylline.group)
-  AGENT_BUS_TOKEN          Olympus Bus bearer token or obl_ lease (never logged)
+  AGENT_BUS_TOKEN          Olympus Bus member bearer token (sib_...; never logged)
   EXECUTOR_MCP_URL         Default Executor MCP endpoint (https://mcp.executor.sh/mcp)
   EXECUTOR_TOKEN           Optional Executor MCP bearer token (never logged)
   EXECUTOR_WEBHOOK_SECRET  Default whsec_ signing secret (never logged)
 `;
+
+const LISTEN_USAGE = `Usage: agent-bus listen [options]
+
+Connect to Olympus Bus with durable cursor replay and print wake events.
+Requires a sib_ member bearer token in AGENT_BUS_TOKEN (obl_ leases are channel-only).
+
+Options:
+  --url <url>        Olympus API URL (default: AGENT_BUS_URL or https://api.sibylline.group)
+  --machine <id>     Stable machine identifier (default: AGENT_BUS_MACHINE or local-agent)
+  --store <path>     Cursor store JSON file path (default: ./.agent-bus/cursor.json)
+  --pattern <pat>    Subject or glob pattern to subscribe to (repeatable; default: executor:*)
+  --from-now         Skip pre-existing unhandled backlog and print only new events
+  --json             Print full JSON wake payloads instead of one-line summaries
+  -h, --help         Show this help text
+
+Environment variables:
+  AGENT_BUS_TOKEN    Required sib_ member bearer token (never logged)
+  AGENT_BUS_URL      Default Olympus API URL
+  AGENT_BUS_MACHINE  Default machine identifier
+`;
+
+const VERIFY_WEBHOOK_USAGE = `Usage: agent-bus verify-webhook [options]
+
+Verify a Standard Webhooks signature and parse an Executor event envelope.
+
+Options:
+  --secret <whsec_...>      Standard Webhooks signing secret (or EXECUTOR_WEBHOOK_SECRET env var)
+  --id <id>                 Required webhook-id header value
+  --timestamp <sec>         Required webhook-timestamp header value (Unix seconds)
+  --signature <v1,...>      Required webhook-signature header value
+  --subscription-id <id>    Optional x-mcp-subscription-id header value
+  --body <json>             Raw JSON body (reads stdin when omitted)
+  -h, --help                Show this help text
+
+Environment variables:
+  EXECUTOR_WEBHOOK_SECRET   Default whsec_ signing secret (never logged)
+`;
+
+const RENEW_USAGE = `Usage: agent-bus renew [options]
+
+Run a proactive 7-day renewal pass over stored Executor MCP Event subscriptions.
+
+Options:
+  --endpoint <url>          Executor MCP endpoint (default: EXECUTOR_MCP_URL or https://mcp.executor.sh/mcp)
+  --store <path>            Cursor store JSON file path (default: ./.agent-bus/cursor.json)
+  --webhook-url <url>       Required webhook delivery URL for renewed subscriptions
+  -h, --help                Show this help text
+
+Environment variables:
+  EXECUTOR_WEBHOOK_SECRET   Required whsec_ signing secret (never logged)
+  EXECUTOR_MCP_URL          Default Executor MCP endpoint
+  EXECUTOR_TOKEN            Optional Executor MCP bearer token (never logged)
+`;
+
+const SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
+  listen: LISTEN_USAGE,
+  "verify-webhook": VERIFY_WEBHOOK_USAGE,
+  renew: RENEW_USAGE,
+};
 
 function readStdinUtf8(): string {
   return readFileSync(0, "utf8");
@@ -50,12 +112,23 @@ async function runListen(argv: string[]): Promise<number> {
       pattern: { type: "string", multiple: true },
       "from-now": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
     },
     strict: true,
   });
+  if (values.help) {
+    process.stdout.write(LISTEN_USAGE);
+    return 0;
+  }
   const token = process.env.AGENT_BUS_TOKEN;
   if (!token) {
     process.stderr.write("error: set AGENT_BUS_TOKEN in the environment\n");
+    return 1;
+  }
+  if (token.startsWith(LEASE_PREFIX)) {
+    process.stderr.write(
+      "error: AGENT_BUS_TOKEN starts with obl_ (channel-only sandbox lease); `agent-bus listen` replays the durable event log and requires a sib_ member bearer token\n",
+    );
     return 1;
   }
   const patterns = values.pattern && values.pattern.length > 0 ? values.pattern : ["executor:*"];
@@ -98,9 +171,14 @@ async function runVerifyWebhook(argv: string[]): Promise<number> {
       signature: { type: "string" },
       "subscription-id": { type: "string" },
       body: { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
     },
     strict: true,
   });
+  if (values.help) {
+    process.stdout.write(VERIFY_WEBHOOK_USAGE);
+    return 0;
+  }
   const secret = values.secret ?? process.env.EXECUTOR_WEBHOOK_SECRET;
   if (!secret || !values.id || !values.timestamp || !values.signature) {
     process.stderr.write("error: --id, --timestamp, --signature, and --secret (or EXECUTOR_WEBHOOK_SECRET) are required\n");
@@ -136,9 +214,14 @@ async function runRenew(argv: string[]): Promise<number> {
       endpoint: { type: "string", default: process.env.EXECUTOR_MCP_URL ?? DEFAULT_EXECUTOR_MCP_URL },
       store: { type: "string", default: "./.agent-bus/cursor.json" },
       "webhook-url": { type: "string" },
+      help: { type: "boolean", short: "h", default: false },
     },
     strict: true,
   });
+  if (values.help) {
+    process.stdout.write(RENEW_USAGE);
+    return 0;
+  }
   const secret = process.env.EXECUTOR_WEBHOOK_SECRET;
   if (!values["webhook-url"] || !secret) {
     process.stderr.write("error: --webhook-url and EXECUTOR_WEBHOOK_SECRET env var are required\n");
@@ -161,7 +244,16 @@ async function runRenew(argv: string[]): Promise<number> {
 
 export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   const [cmd, ...rest] = argv;
-  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+  if (!cmd || cmd === "--help" || cmd === "-h") {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  if (cmd === "help") {
+    const topic = rest[0];
+    if (topic && topic in SUBCOMMAND_USAGE) {
+      process.stdout.write(SUBCOMMAND_USAGE[topic]!);
+      return 0;
+    }
     process.stdout.write(USAGE);
     return 0;
   }

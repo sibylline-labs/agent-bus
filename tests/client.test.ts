@@ -29,17 +29,19 @@ function makeExecutorEnvelope(n: number, deliveryId = `executor:deliv_${n}`): Bu
 describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
   const scratchDir = join(import.meta.dir, "../data/scratch/test-client");
   const VALID_TOKEN = ["sib", "testtoken12345678"].join("_");
+  const LEASE_TOKEN = ["obl", "01J00000000000000000000001", "A".repeat(43)].join("_");
 
   interface HubEvent {
     readonly seq: number;
     readonly envelope: BusEnvelope;
   }
 
-  let server: ReturnType<typeof Bun.serve<{ machine: string }>>;
+  let server: ReturnType<typeof Bun.serve<{ machine: string; isLease: boolean }>>;
   let baseUrl = "";
   const log: HubEvent[] = [];
   const cursors = new Map<string, number>();
-  const liveSockets = new Map<string, Bun.ServerWebSocket<{ machine: string }>>();
+  const liveSockets = new Map<string, Bun.ServerWebSocket<{ machine: string; isLease: boolean }>>();
+  const leaseFrames: unknown[] = [];
   let injectLiveMidReplay: HubEvent | null = null;
   let forceUpgradeStatus: { status: number; code: string } | null = null;
 
@@ -49,6 +51,7 @@ describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
     const ev = { seq: log.length + 1, envelope };
     log.push(ev);
     for (const ws of liveSockets.values()) {
+      if (ws.data.isLease) continue;
       ws.send(JSON.stringify({ t: "event", seq: ev.seq, envelope: ev.envelope }));
     }
     return ev;
@@ -56,7 +59,7 @@ describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
 
   beforeAll(() => {
     mkdirSync(scratchDir, { recursive: true });
-    server = Bun.serve<{ machine: string }>({
+    server = Bun.serve<{ machine: string; isLease: boolean }>({
       port: 0,
       hostname: "127.0.0.1",
       fetch(req, srv) {
@@ -69,11 +72,13 @@ describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
               { status: forceUpgradeStatus.status },
             );
           }
-          if (auth !== `Bearer ${VALID_TOKEN}`) {
+          const isMember = auth === `Bearer ${VALID_TOKEN}`;
+          const isLease = auth === `Bearer ${LEASE_TOKEN}`;
+          if (!isMember && !isLease) {
             return Response.json({ code: "invalid_token", status: 401 }, { status: 401 });
           }
           const machine = url.searchParams.get("machine") ?? "unknown";
-          if (srv.upgrade(req, { data: { machine } })) return undefined;
+          if (srv.upgrade(req, { data: { machine, isLease } })) return undefined;
           return new Response("upgrade required", { status: 426 });
         }
         if (url.pathname === "/v1/bus/publish" && req.method === "POST") {
@@ -85,11 +90,17 @@ describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
         open(ws) {
           const machine = ws.data.machine;
           liveSockets.set(machine, ws);
+          // Lease sockets hold no durable cursor row and receive no `hello` frame.
+          if (ws.data.isLease) return;
           const cursor = cursors.get(machine) ?? 0;
           ws.send(JSON.stringify({ t: "hello", seq_head: log.length, cursor, floor: log.length > 0 ? 1 : 0 }));
         },
         message(ws, msg) {
           const frame = JSON.parse(String(msg)) as { t: string; after?: number; seq?: number };
+          if (ws.data.isLease) {
+            leaseFrames.push(frame);
+            return;
+          }
           const machine = ws.data.machine;
           if (frame.t === "replay") {
             const after = frame.after ?? 0;
@@ -276,5 +287,79 @@ describe("AgentBusClient, CursorStores, and bus-wire@3 interleavings", () => {
         },
       }),
     ).rejects.toThrow(/secret prefix/i);
+  });
+
+  // admits: integration: obl_ sandbox lease sockets receive no hello frame from the hub, so connect() must resolve on WebSocket open, allow immediate channel frame writes and repeat connect(), and still reject 401/403 pre-open refusals without echoing secret-prefixed codes.
+  it("resolves connect() on open for obl_ leases without hello, sends channel frames immediately, and rejects refused leases", async () => {
+    leaseFrames.length = 0;
+
+    const leaseClient = new AgentBusClient({
+      url: baseUrl,
+      token: LEASE_TOKEN,
+      machine: "m-lease-1",
+      livenessBoundMs: 0,
+    });
+
+    const outcome = await Promise.race([
+      leaseClient.connect().then(() => "resolved"),
+      Bun.sleep(1_000).then(() => "timed_out"),
+    ]);
+    expect(outcome).toBe("resolved");
+    expect(leaseClient.state()).toBe("connected");
+    expect(leaseClient.hello()).toBeNull();
+
+    // Repeat connect() while already open resolves immediately without waiting for hello.
+    const repeatOutcome = await Promise.race([
+      leaseClient.connect().then(() => "resolved"),
+      Bun.sleep(200).then(() => "timed_out"),
+    ]);
+    expect(repeatOutcome).toBe("resolved");
+
+    expect(leaseClient.attachSession({ session: "ses_lease_1", runtime: "sdk", state: "idle" })).toBe(true);
+    expect(leaseClient.subscribeChannel("ses_lease_1", ["agent:planner"])).toBe(true);
+    expect(
+      leaseClient.publishChannel({
+        id: "ch_pub_1",
+        session: "ses_lease_1",
+        message: {
+          channel: BUS_CHANNEL_SCHEMA,
+          kind: "duck.context",
+          to: "agent:planner",
+          delivery: "context",
+          body: "lease connected",
+          reply_to: null,
+        },
+      }),
+    ).toBe(true);
+
+    await Bun.sleep(40);
+    expect(leaseFrames.map((f) => (f as { t: string }).t)).toEqual(["session_attach", "subscribe", "publish"]);
+    await leaseClient.disconnect();
+
+    // Invalid obl_ lease still rejects pre-open with terminal refused state and problem code.
+    const badLease = ["obl", "01J00000000000000000000001", "B".repeat(43)].join("_");
+    const refusedLease = new AgentBusClient({
+      url: baseUrl,
+      token: badLease,
+      machine: "m-lease-bad",
+      backoffMs: () => 20,
+    });
+    await expect(refusedLease.connect()).rejects.toThrow(/refused/i);
+    expect(refusedLease.state()).toBe("refused");
+    expect(refusedLease.refusal()?.status).toBe(401);
+    expect(refusedLease.refusal()?.code).toBe("invalid_token");
+
+    // Hostile refusal carrying a secret-prefixed code must not surface the secret in refusal().code.
+    forceUpgradeStatus = { status: 403, code: ["sib", "leakedtoken123456"].join("_") };
+    const hostileRefusal = new AgentBusClient({
+      url: baseUrl,
+      token: badLease,
+      machine: "m-lease-hostile",
+      backoffMs: () => 20,
+    });
+    await expect(hostileRefusal.connect()).rejects.toThrow(/refused/i);
+    expect(hostileRefusal.refusal()?.status).toBe(403);
+    expect(hostileRefusal.refusal()?.code).toBeUndefined();
+    forceUpgradeStatus = null;
   });
 });
