@@ -17,7 +17,8 @@
     "test:node": "node --test tests/runtimes/node-smoke.test.mjs",
     "test:package": "bun test ./tests/package.test.ts",
     "test": "bun run build && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
-    "ci": "bun run build && bun run typecheck && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package"
+    "ci": "bun run build && bun run typecheck && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
+    "test:example": "cd examples/cloudflare-alchemy && bun install --frozen-lockfile && bun run typecheck && bun run test"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

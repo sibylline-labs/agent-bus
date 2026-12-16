@@ -45,6 +45,10 @@ await bridge.start();
 
 See the full [Executor Quickstart](https://docs.sibylline.group/bus/executor-quickstart) for end-to-end setup.
 
+## Self-Hosting
+
+[`examples/cloudflare-alchemy`](./examples/cloudflare-alchemy) deploys a single-tenant bus to your own Cloudflare account: one Worker and one SQLite Durable Object, deployed with Alchemy. It verifies signed webhooks, replays from per-machine cursors and wakes the same client over `bus-wire@3`.
+
 ## Development
 
 ```bash

@@ -1,0 +1,4 @@
+node_modules/
+.alchemy/
+.agent-bus/
+.env

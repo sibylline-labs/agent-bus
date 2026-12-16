@@ -1,0 +1,4 @@
+# Refuse third-party packages published less than 7 days ago.
+[install]
+minimumReleaseAge = 604800
+minimumReleaseAgeExcludes = ["@sibylline-labs/agent-bus"]
