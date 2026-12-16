@@ -129,6 +129,7 @@ async function rawSocket(query: string) {
 }
 
 describe("webhook ingest", () => {
+  // admits: boundary-io: a retried delivery, signed by either rotated secret, must keep its first seq; only the SQLite UNIQUE path on workerd shows that.
   it("stores a signed event once, whichever active secret signed it", async () => {
     const first = (await (await deliver({ id: "msg_retry" })).json()) as { seq: number };
     const retry = await deliver({ id: "msg_retry", secret: NEXT_SECRET });
@@ -136,6 +137,7 @@ describe("webhook ingest", () => {
     expect(await retry.json()).toEqual({ seq: first.seq, duplicate: true });
   });
 
+  // admits: boundary-io: tampered, foreign-secret, stale, unsigned and oversize bodies arrive over real HTTP and must each be refused before anything is stored.
   it("refuses a delivery it cannot verify and stores nothing", async () => {
     const before = await deliverSeq();
     expect(await codeOf(await deliver({ tampered: "{}" }))).toEqual([401, "signature_mismatch"]);
@@ -146,6 +148,7 @@ describe("webhook ingest", () => {
     expect(await deliverSeq()).toBe(before + 1);
   });
 
+  // admits: boundary-io: Executor activates a subscription only after this echo over HTTP.
   it("echoes a signed verification challenge", async () => {
     const response = await deliver({ body: JSON.stringify({ type: "verification", challenge: "chal_1" }) });
     expect(await response.json()).toEqual({ challenge: "chal_1" });
@@ -153,6 +156,7 @@ describe("webhook ingest", () => {
 });
 
 describe("bearer auth and routing", () => {
+  // admits: integration: the published client's refusal probe must read the Worker's 401 problem body as final; a near-miss token must not pass the constant-time compare.
   it("refuses a missing or wrong token, which the client treats as final", async () => {
     const connectUrl = `${bus.url}/v1/bus/connect?machine=laptop`;
     expect(await codeOf(await fetch(connectUrl))).toEqual([401, "invalid_token"]);
@@ -164,12 +168,14 @@ describe("bearer auth and routing", () => {
     expect(instance.state()).toBe("refused");
   });
 
+  // admits: integration: a deploy with a weak token or a non-whsec secret must fail closed (503); no type can see deploy-time env values.
   it("refuses everything while its secrets are unusable", async () => {
     const connectUrl = `${misconfigured.url}/v1/bus/connect?machine=laptop`;
     expect(await codeOf(await fetch(connectUrl, { headers: { authorization: "Bearer short" } }))).toEqual([503, "token_not_configured"]);
     expect(await codeOf(await deliver({ to: misconfigured.url }))).toEqual([503, "webhook_secret_not_configured"]);
   });
 
+  // admits: boundary-io: routing and the upgrade and machine-id checks are HTTP behaviour of the deployed Worker.
   it("answers only its two routes", async () => {
     const headers = { authorization: `Bearer ${TOKEN}` };
     expect(await codeOf(await fetch(`${bus.url}/v1/bus/connect?machine=laptop`, { headers }))).toEqual([426, "upgrade_required"]);
@@ -180,6 +186,7 @@ describe("bearer auth and routing", () => {
 });
 
 describe("cursor replay and wakes", () => {
+  // admits: integration: sleep-proof delivery across reconnects, more than two replay pages and a fresh store needs the real client, the real hub cursor and workerd hibernation together.
   it("wakes a connected machine, then replays what it missed while offline, in order and once", async () => {
     await deliverSeq(); // Before this machine's first connect, so never delivered to it.
     const { instance, seen, store } = client("sleeper");
@@ -209,6 +216,7 @@ describe("cursor replay and wakes", () => {
     await reinstalled.instance.disconnect();
   }, 60_000);
 
+  // admits: algorithmic: a live push sent mid-paging would raise the client's highest stored seq past the unpaged rows and lose them on a disconnect.
   it("holds a live event back until a paged replay reaches it", async () => {
     const { ws, next } = await rawSocket("machine=pager");
     const replayPage = async (after: number) => {
@@ -235,6 +243,7 @@ describe("cursor replay and wakes", () => {
     ws.close();
   });
 
+  // admits: boundary-io: malformed, binary, beyond-head and channel frames over a real socket must get error frames without moving the cursor.
   it("answers frames it cannot honour and keeps the cursor", async () => {
     const { ws, next, hello } = await rawSocket("machine=odd");
     if (hello.t !== "hello") throw new Error("expected hello");
