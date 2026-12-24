@@ -668,7 +668,7 @@ export class AgentBusClient {
     }
     // Without a pong signal (workerd, browsers) a quiet socket is indistinguishable from a dead one,
     // so the bound is only enforced where pings are sent and pongs are observable.
-    if (this.livenessBoundMs > 0 && this.pingIntervalMs > 0 && typeof sock.ping === "function") {
+    if (this.livenessBoundMs > 0 && this.pingIntervalMs > 0 && pongObservable) {
       this.livenessTimer = setInterval(() => {
         if (this.stopped || gen !== this.socketGen) return;
         if (this.now() - this.lastFrameAt > this.livenessBoundMs) {

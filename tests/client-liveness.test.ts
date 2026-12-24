@@ -118,7 +118,7 @@ describe("AgentBusClient liveness and proxy", () => {
       return seen;
     }
 
-    // admits: integration: Bun ignores https_proxy unless `proxy` is passed, so wss must reach the CONNECT proxy.
+    // admits: integration: a wss connect must reach the CONNECT proxy named by https_proxy, whether or not this Bun version reads it by itself.
     it("routes wss through the proxy", async () => {
       const seen = await connectVia("wss://hub.example.test", "set");
       expect(seen[0]).toMatch(/^CONNECT hub\.example\.test:443 /);
