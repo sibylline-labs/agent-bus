@@ -14,7 +14,7 @@
     "test:unit": "bun test ./tests/*.test.ts",
     "test:e2e": "bun test ./tests/e2e/sleep-proof-wake.test.ts",
     "test:executor-e2e": "bun test ./tests/e2e/executor-runtime.test.ts",
-    "test:node": "node --test tests/runtimes/node-smoke.test.mjs",
+    "test:node": "node --test tests/runtimes/node-smoke.test.mjs tests/runtimes/node-ws-liveness.test.mjs",
     "test:package": "bun test ./tests/package.test.ts",
     "test": "bun run build && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
     "ci": "bun run build && bun run typecheck && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
@@ -28,6 +28,7 @@
     "bun-types": "1.4.4",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "typescript": "6.0.3"
+    "typescript": "6.0.3",
+    "ws": "8.23.4"
   }
 }

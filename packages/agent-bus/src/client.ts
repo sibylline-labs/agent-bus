@@ -69,10 +69,21 @@ export interface BusWebSocketLike {
   addEventListener(type: "message", listener: (ev: { readonly data: unknown }) => void): void;
   addEventListener(type: "close", listener: (ev: { readonly code?: number; readonly reason?: string }) => void): void;
   addEventListener(type: "error", listener: (ev: unknown) => void): void;
-  /** Emitted by runtimes that expose protocol pongs (Bun, Node `ws`). */
-  addEventListener(type: "pong", listener: () => void): void;
   ping?: () => void;
   terminate?: () => void;
+  /** Node `ws` emits protocol pongs through `on`, not `addEventListener`. */
+  on?: (event: string, listener: () => void) => unknown;
+}
+
+/** Attach a pong listener the runtime really delivers: `on` (Node `ws`), else `addEventListener` (Bun). */
+function listenForPong(sock: BusWebSocketLike, listener: () => void): boolean {
+  if (typeof sock.ping !== "function") return false;
+  if (typeof sock.on === "function") {
+    sock.on("pong", listener);
+    return true;
+  }
+  (sock as unknown as { addEventListener(type: "pong", l: () => void): void }).addEventListener("pong", listener);
+  return true;
 }
 
 export type WebSocketFactory = (
@@ -161,8 +172,7 @@ async function openDefaultWebSocket(
   headers: Readonly<Record<string, string>>,
   fetchImpl: typeof fetch,
 ): Promise<BusWebSocketLike> {
-  // Bun's WebSocket constructor natively accepts `{ headers }`, and `proxy` only when passed explicitly:
-  // it does not read `https_proxy` itself.
+  // Bun's WebSocket constructor natively accepts `{ headers }` and an explicit `proxy`.
   if (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
     const Ctor = WebSocket as unknown as new (
       url: string,
@@ -600,7 +610,7 @@ export class AgentBusClient {
       this.attempt = 0;
       this.lastFrameAt = this.now();
       this.setState("connected");
-      this.startLivenessTimers(sock, gen);
+      this.startLivenessTimers(sock, gen, pongObservable);
       if (this.isLeaseToken()) {
         this.resolveConnectWaiters();
       }
@@ -614,7 +624,7 @@ export class AgentBusClient {
       this.handleRawMessage(ev.data);
     });
     // A pong proves the peer is alive even when no event frame arrives.
-    sock.addEventListener("pong", () => {
+    const pongObservable = listenForPong(sock, () => {
       if (this.stopped || gen !== this.socketGen) return;
       this.lastFrameAt = this.now();
     });
@@ -645,7 +655,7 @@ export class AgentBusClient {
     if (sock.readyState === 1) markOpen();
   }
 
-  private startLivenessTimers(sock: BusWebSocketLike, gen: number): void {
+  private startLivenessTimers(sock: BusWebSocketLike, gen: number, pongObservable: boolean): void {
     if (this.pingIntervalMs > 0 && typeof sock.ping === "function") {
       this.pingTimer = setInterval(() => {
         if (this.stopped || gen !== this.socketGen || sock.readyState !== 1) return;
