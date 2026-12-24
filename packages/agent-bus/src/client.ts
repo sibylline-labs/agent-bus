@@ -71,6 +71,19 @@ export interface BusWebSocketLike {
   addEventListener(type: "error", listener: (ev: unknown) => void): void;
   ping?: () => void;
   terminate?: () => void;
+  /** Node `ws` emits protocol pongs through `on`, not `addEventListener`. */
+  on?: (event: string, listener: () => void) => unknown;
+}
+
+/** Attach a pong listener the runtime really delivers: `on` (Node `ws`), else `addEventListener` (Bun). */
+function listenForPong(sock: BusWebSocketLike, listener: () => void): boolean {
+  if (typeof sock.ping !== "function") return false;
+  if (typeof sock.on === "function") {
+    sock.on("pong", listener);
+    return true;
+  }
+  (sock as unknown as { addEventListener(type: "pong", l: () => void): void }).addEventListener("pong", listener);
+  return true;
 }
 
 export type WebSocketFactory = (
@@ -159,13 +172,15 @@ async function openDefaultWebSocket(
   headers: Readonly<Record<string, string>>,
   fetchImpl: typeof fetch,
 ): Promise<BusWebSocketLike> {
-  // Bun's WebSocket constructor natively accepts `{ headers }`.
+  // Bun's WebSocket constructor natively accepts `{ headers }` and an explicit `proxy`.
   if (typeof (globalThis as { Bun?: unknown }).Bun !== "undefined") {
     const Ctor = WebSocket as unknown as new (
       url: string,
-      opts: { readonly headers: Readonly<Record<string, string>> },
+      opts: { readonly headers: Readonly<Record<string, string>>; readonly proxy?: string },
     ) => BusWebSocketLike;
-    return new Ctor(wsUrl, { headers });
+    const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+    const proxy = /^wss:/i.test(wsUrl) ? (env?.https_proxy ?? env?.HTTPS_PROXY) : undefined;
+    return new Ctor(wsUrl, proxy ? { headers, proxy } : { headers });
   }
 
   // Cloudflare Workers (`workerd`) accepts outbound WebSocket upgrades via `fetch` with `Upgrade: websocket`.
@@ -595,7 +610,7 @@ export class AgentBusClient {
       this.attempt = 0;
       this.lastFrameAt = this.now();
       this.setState("connected");
-      this.startLivenessTimers(sock, gen);
+      this.startLivenessTimers(sock, gen, pongObservable);
       if (this.isLeaseToken()) {
         this.resolveConnectWaiters();
       }
@@ -607,6 +622,11 @@ export class AgentBusClient {
       if (!opened) markOpen();
       this.lastFrameAt = this.now();
       this.handleRawMessage(ev.data);
+    });
+    // A pong proves the peer is alive even when no event frame arrives.
+    const pongObservable = listenForPong(sock, () => {
+      if (this.stopped || gen !== this.socketGen) return;
+      this.lastFrameAt = this.now();
     });
     sock.addEventListener("error", () => {
       // Close event handles reconnect / refusal probe.
@@ -635,7 +655,7 @@ export class AgentBusClient {
     if (sock.readyState === 1) markOpen();
   }
 
-  private startLivenessTimers(sock: BusWebSocketLike, gen: number): void {
+  private startLivenessTimers(sock: BusWebSocketLike, gen: number, pongObservable: boolean): void {
     if (this.pingIntervalMs > 0 && typeof sock.ping === "function") {
       this.pingTimer = setInterval(() => {
         if (this.stopped || gen !== this.socketGen || sock.readyState !== 1) return;
@@ -646,7 +666,9 @@ export class AgentBusClient {
         }
       }, this.pingIntervalMs);
     }
-    if (this.livenessBoundMs > 0) {
+    // Without a pong signal (workerd, browsers) a quiet socket is indistinguishable from a dead one,
+    // so the bound is only enforced where pings are sent and pongs are observable.
+    if (this.livenessBoundMs > 0 && this.pingIntervalMs > 0 && pongObservable) {
       this.livenessTimer = setInterval(() => {
         if (this.stopped || gen !== this.socketGen) return;
         if (this.now() - this.lastFrameAt > this.livenessBoundMs) {
