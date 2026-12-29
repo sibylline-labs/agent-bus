@@ -10,6 +10,7 @@
   "scripts": {
     "build": "bunx tsc -p packages/agent-bus/tsconfig.json && bunx tsc -p packages/executor-app/tsconfig.json",
     "typecheck": "bunx tsc --noEmit -p packages/agent-bus/tsconfig.core.json && bunx tsc --noEmit -p packages/agent-bus/tsconfig.json && bunx tsc --noEmit -p packages/executor-app/tsconfig.json && bunx tsc --noEmit -p packages/executor-app/tsconfig.ui.json && bunx tsc --noEmit -p tsconfig.json",
+    "lint:pragma": "pragma lint . --strict",
     "lint:scrub": "bun scripts/scrub-check.ts --history",
     "test:unit": "bun test ./tests/*.test.ts",
     "test:e2e": "bun test ./tests/e2e/sleep-proof-wake.test.ts",
@@ -17,10 +18,11 @@
     "test:node": "node --test tests/runtimes/node-smoke.test.mjs tests/runtimes/node-ws-liveness.test.mjs",
     "test:package": "bun test ./tests/package.test.ts",
     "test": "bun run build && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
-    "ci": "bun run build && bun run typecheck && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
+    "ci": "bun run build && bun run typecheck && bun run lint:pragma && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
     "test:example": "cd examples/cloudflare-alchemy && bun install --frozen-lockfile && bun run typecheck && bun run test"
   },
   "devDependencies": {
+    "@sibylline-labs/pragma": "2.0.0-alpha6",
     "@types/node": "24.19.4",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
