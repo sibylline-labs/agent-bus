@@ -18,6 +18,13 @@ Public MIT monorepo for `@sibylline-labs/agent-bus` and `@sibylline-labs/agent-b
 - `bun run test:executor-e2e` — Live local `executor serve` workerd E2E
 - `bun run test:node` — Node runtime smoke tests
 - `bun run test:package` — npm tarball & clean-room import tests
+- `bun run lint:pragma` — Architecture rules in `pragma.ts` (root and per package)
 - `bun run lint:scrub` — Public-repo hygiene check (`--history`)
 - `bun run test:example` — Install, typecheck and test the self-hosting template against `alchemy dev` (separate CI job)
 - `bun run ci` — Full CI matrix
+
+## Zero-dependency boundary
+
+`@sibylline-labs/agent-bus` and `@sibylline-labs/agent-bus-executor-app` are published for outside consumers and keep `"dependencies": {}`. They are deliberately exempt from the Effect v4 + `@sibylline-labs/hera` runtime, the `agent-bus` CLI included: it uses `node:util` `parseArgs` and plain `fetch`. Adding a runtime dependency ends the exemption and needs a maintainer's decision.
+
+`eris.config.ts` holds the CI gates and source paths; `pragma.ts` holds the architecture rules; `REVIEW.md` holds the review criteria.
