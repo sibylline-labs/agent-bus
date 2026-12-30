@@ -18,7 +18,7 @@
     "test:node": "node --test tests/runtimes/node-smoke.test.mjs tests/runtimes/node-ws-liveness.test.mjs",
     "test:package": "bun test ./tests/package.test.ts",
     "test": "bun run build && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
-    "ci": "bun run build && bun run typecheck && bun run lint:pragma && bun run lint:scrub && bun run test:unit && bun run test:e2e && bun run test:node && bun run test:package",
+    "ci": "bun scripts/ci.ts",
     "test:example": "cd examples/cloudflare-alchemy && bun install --frozen-lockfile && bun run typecheck && bun run test"
   },
   "devDependencies": {
