@@ -5,12 +5,25 @@ import { createAppClient, queryReference } from "apps/client";
 import { useAppQuery } from "apps/react";
 import type { GetBusConfigQuery, ListDeliveriesQuery, ListRoutesQuery } from "../src/index.js";
 import { BusConfigView, DeliveryRecord, EventRouteRecord } from "../src/schema.js";
+import { Badge } from "./components/badge.js";
+import { Ledger, LedgerRow } from "./components/ledger-row.js";
+import { MetricStrip } from "./components/metric-strip.js";
+import { Status, type StatusTone } from "./components/status.js";
 import "./style.css";
 
-function badgeClass(status: string): string {
-  if (status === "active" || status === "delivered" || status === "renewed") return "ab-badge ab-badge-ok";
-  if (status === "queued") return "ab-badge ab-badge-warn";
-  return "ab-badge ab-badge-err";
+const CARD = "min-w-0 rounded-lg border border-hairline-strong bg-panel px-5 pt-5 pb-2";
+
+const WHEN = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", hourCycle: "h23" });
+
+function when(value: string): string {
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? value : WHEN.format(at);
+}
+
+function statusTone(status: string): StatusTone {
+  if (status === "active" || status === "delivered" || status === "renewed") return "good";
+  if (status === "queued") return "busy";
+  return "bad";
 }
 
 export function AgentBusStatusApp() {
@@ -46,97 +59,83 @@ export function AgentBusStatusApp() {
   const activeCount = routes.filter((r) => r.status === "active").length;
 
   return (
-    <main className="ab-shell">
-      <header className="ab-header">
-        <div>
-          <h1 className="ab-title">Agent Bus for Executor</h1>
-          <p className="ab-subtitle">
+    <main className="mx-auto grid max-w-5xl gap-6 px-5 pt-6 pb-12">
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0">
+          <h1 className="type-h2">Agent Bus for Executor</h1>
+          <p className="mt-3 type-ui text-ink-2">
             Sleep-proof MCP Events routing, 7-day subscription renewal, and live agent wake deliveries.
           </p>
         </div>
-        <span className={config?.hasWebhookSecret ? "ab-badge ab-badge-ok" : "ab-badge ab-badge-warn"}>
+        <Status tone={config?.hasWebhookSecret ? "good" : "ask"} live>
           {config?.hasWebhookSecret ? "Webhook Armed" : "Configure Webhook"}
-        </span>
+        </Status>
       </header>
 
-      <section className="ab-grid">
-        <div className="ab-card">
-          <div className="ab-card-label">Active Routes</div>
-          <div className="ab-card-value">{activeCount}</div>
-        </div>
-        <div className="ab-card">
-          <div className="ab-card-label">Recent Deliveries</div>
-          <div className="ab-card-value">{deliveries.length}</div>
-        </div>
-        <div className="ab-card">
-          <div className="ab-card-label">Olympus API</div>
-          <div className="ab-mono" style={{ marginTop: 8 }}>
-            {config?.olympusUrl ?? "Loading..."}
-          </div>
-        </div>
-      </section>
+      <MetricStrip
+        metrics={[
+          { label: "Active Routes", value: String(activeCount) },
+          { label: "Recent Deliveries", value: String(deliveries.length) },
+        ]}
+      />
 
-      <section className="ab-section">
-        <h2>Routed Executor MCP Events</h2>
+      <Ledger>
+        <LedgerRow label="Olympus API" figure>
+          {config?.olympusUrl ?? "Loading..."}
+        </LedgerRow>
+      </Ledger>
+
+      <section className="grid gap-3">
+        <h2 className="type-h3">Routed Executor MCP Events</h2>
         {routes.length === 0 ? (
-          <p className="ab-empty">No event routes yet. Call routes.subscribe to bridge an Executor event onto Olympus Bus.</p>
+          <p className="type-note text-ink-3">
+            No event routes yet. Call routes.subscribe to bridge an Executor event onto Olympus Bus.
+          </p>
         ) : (
-          <table className="ab-table">
-            <thead>
-              <tr>
-                <th>Event</th>
-                <th>Status</th>
-                <th>Subscription ID</th>
-                <th>Refresh Before</th>
-                <th>Expires At</th>
-              </tr>
-            </thead>
-            <tbody>
-              {routes.map((row) => (
-                <tr key={row.routeKey}>
-                  <td className="ab-mono">{row.eventName}</td>
-                  <td>
-                    <span className={badgeClass(row.status)}>{row.status}</span>
-                  </td>
-                  <td className="ab-mono">{row.subscriptionId}</td>
-                  <td className="ab-mono">{row.refreshBefore}</td>
-                  <td className="ab-mono">{row.expiresAt}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          routes.map((row) => (
+            <article key={row.routeKey} className={CARD}>
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-2">
+                <h3 className="type-money min-w-0 [overflow-wrap:anywhere]">{row.eventName}</h3>
+                <Status tone={statusTone(row.status)}>{row.status}</Status>
+              </div>
+              <Ledger>
+                <LedgerRow label="Subscription ID" figure>
+                  {row.subscriptionId}
+                </LedgerRow>
+                <LedgerRow label="Refresh Before" figure>
+                  {when(row.refreshBefore)}
+                </LedgerRow>
+                <LedgerRow label="Expires At" figure>
+                  {when(row.expiresAt)}
+                </LedgerRow>
+              </Ledger>
+            </article>
+          ))
         )}
       </section>
 
-      <section className="ab-section">
-        <h2>Recent Wakes &amp; Renewals</h2>
+      <section className="grid gap-3">
+        <h2 className="type-h3">Recent Wakes &amp; Renewals</h2>
         {deliveries.length === 0 ? (
-          <p className="ab-empty">No wake or renewal deliveries recorded yet.</p>
+          <p className="type-note text-ink-3">No wake or renewal deliveries recorded yet.</p>
         ) : (
-          <table className="ab-table">
-            <thead>
-              <tr>
-                <th>Kind</th>
-                <th>Target</th>
-                <th>Status</th>
-                <th>Detail</th>
-                <th>Created At</th>
-              </tr>
-            </thead>
-            <tbody>
-              {deliveries.map((row) => (
-                <tr key={row.id}>
-                  <td className="ab-mono">{row.kind}</td>
-                  <td className="ab-mono">{row.target}</td>
-                  <td>
-                    <span className={badgeClass(row.status)}>{row.status}</span>
-                  </td>
-                  <td>{row.detail}</td>
-                  <td className="ab-mono">{row.createdAt}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          deliveries.map((row) => (
+            <article key={row.id} className={CARD}>
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Badge>{row.kind}</Badge>
+                  <h3 className="type-money min-w-0 [overflow-wrap:anywhere]">{row.target}</h3>
+                </div>
+                <Status tone={statusTone(row.status)}>{row.status}</Status>
+              </div>
+              <Ledger>
+                <LedgerRow label="Detail" className="flex-col items-start [&_dd]:ml-0 [&_dd]:max-w-none [&_dd]:text-left">{row.detail}</LedgerRow>
+                <LedgerRow label="Created At" figure>
+                  {when(row.createdAt)}
+                </LedgerRow>
+              </Ledger>
+            </article>
+          ))
         )}
       </section>
     </main>

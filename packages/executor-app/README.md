@@ -22,6 +22,12 @@ Because the `agentBus` requirement uses `.many()`, unlinked installs still expos
 - `webhooks.verify` — dry-run Standard Webhooks `whsec_` signature verification using the linked app account secret and preview the content-free `bus-envelope@1` mapping.
 - `deliveries.list` — inspect append-only wake, context, and renewal audit rows.
 
+## Status UI
+
+The UI in `ui/` uses [`@sibylline-labs/ui`](https://ui.sibylline.group) tokens and components. Deploy the whole `ui/` directory, and list these packages in your app's `package.json` `dependencies` beside `apps`, `react` and `react-dom`: `@sibylline-labs/ui`, `class-variance-authority`, `clsx` and `tailwind-merge`.
+
+The components in `ui/components/` are copied from the `@sibylline-labs/ui` component registry and the faces in `ui/public/` are served as a static file, because Executor's compiler does not resolve package `#` imports or font files referenced by package CSS.
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).
