@@ -11,7 +11,14 @@ import { MetricStrip } from "./components/metric-strip.js";
 import { Status, type StatusTone } from "./components/status.js";
 import "./style.css";
 
-const CARD = "min-w-0 rounded-lg border border-hairline-strong bg-panel p-5";
+const CARD = "min-w-0 rounded-lg border border-hairline-strong bg-panel px-5 pt-5 pb-2";
+
+const WHEN = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short", hourCycle: "h23" });
+
+function when(value: string): string {
+  const at = new Date(value);
+  return Number.isNaN(at.getTime()) ? value : WHEN.format(at);
+}
 
 function statusTone(status: string): StatusTone {
   if (status === "active" || status === "delivered" || status === "renewed") return "good";
@@ -53,10 +60,10 @@ export function AgentBusStatusApp() {
 
   return (
     <main className="mx-auto grid max-w-5xl gap-6 px-5 pt-6 pb-12">
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-rule pb-4">
+      <header className="flex flex-wrap items-center justify-between gap-4">
         <div className="min-w-0">
           <h1 className="type-h2">Agent Bus for Executor</h1>
-          <p className="type-ui text-ink-2">
+          <p className="mt-3 type-ui text-ink-2">
             Sleep-proof MCP Events routing, 7-day subscription renewal, and live agent wake deliveries.
           </p>
         </div>
@@ -96,10 +103,10 @@ export function AgentBusStatusApp() {
                   {row.subscriptionId}
                 </LedgerRow>
                 <LedgerRow label="Refresh Before" figure>
-                  {row.refreshBefore}
+                  {when(row.refreshBefore)}
                 </LedgerRow>
                 <LedgerRow label="Expires At" figure>
-                  {row.expiresAt}
+                  {when(row.expiresAt)}
                 </LedgerRow>
               </Ledger>
             </article>
@@ -122,9 +129,9 @@ export function AgentBusStatusApp() {
                 <Status tone={statusTone(row.status)}>{row.status}</Status>
               </div>
               <Ledger>
-                <LedgerRow label="Detail">{row.detail}</LedgerRow>
+                <LedgerRow label="Detail" className="flex-col items-start [&_dd]:ml-0 [&_dd]:max-w-none [&_dd]:text-left">{row.detail}</LedgerRow>
                 <LedgerRow label="Created At" figure>
-                  {row.createdAt}
+                  {when(row.createdAt)}
                 </LedgerRow>
               </Ledger>
             </article>
