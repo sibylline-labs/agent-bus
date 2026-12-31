@@ -53,9 +53,13 @@
   "dependencies": {},
   "peerDependencies": {
     "@sibylline-labs/agent-bus": "^0.1.0",
+    "@sibylline-labs/ui": ">=0.5.5",
     "apps": ">=0.0.1-beta.1",
+    "class-variance-authority": ">=0.7.1",
+    "clsx": ">=2.1.1",
     "react": ">=19",
-    "react-dom": ">=19"
+    "react-dom": ">=19",
+    "tailwind-merge": ">=3.7.3"
   },
   "peerDependenciesMeta": {
     "react": {
@@ -63,6 +67,24 @@
     },
     "react-dom": {
       "optional": true
+    },
+    "@sibylline-labs/ui": {
+      "optional": true
+    },
+    "class-variance-authority": {
+      "optional": true
+    },
+    "clsx": {
+      "optional": true
+    },
+    "tailwind-merge": {
+      "optional": true
     }
+  },
+  "devDependencies": {
+    "@sibylline-labs/ui": "0.5.5",
+    "class-variance-authority": "0.7.1",
+    "clsx": "2.1.1",
+    "tailwind-merge": "3.7.3"
   }
 }

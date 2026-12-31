@@ -8,9 +8,9 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { generateWebhookSecret, signStandardWebhook } from "@sibylline-labs/agent-bus/core";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
@@ -169,9 +169,13 @@ async function buildDeployFiles(
           version: "0.1.0",
           type: "module",
           dependencies: {
+            "@sibylline-labs/ui": "0.5.5",
             apps: "0.0.1-beta.143",
+            "class-variance-authority": "0.7.1",
+            clsx: "2.1.1",
             react: "19.3.1",
             "react-dom": "19.3.1",
+            "tailwind-merge": "3.7.3",
           },
         },
         null,
@@ -185,10 +189,12 @@ async function buildDeployFiles(
       path: "migrations/0002_event_route_arguments.sql",
       content: readFileSync(join(appDir, "migrations/0002_event_route_arguments.sql"), "utf8"),
     },
-    { path: "ui/index.html", content: readFileSync(join(appDir, "ui/index.html"), "utf8") },
-    { path: "ui/main.tsx", content: readFileSync(join(appDir, "ui/main.tsx"), "utf8") },
-    { path: "ui/style.css", content: readFileSync(join(appDir, "ui/style.css"), "utf8") },
-    { path: "ui/assets.d.ts", content: readFileSync(join(appDir, "ui/assets.d.ts"), "utf8") },
+    ...readdirSync(join(appDir, "ui"), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = join(entry.parentPath, entry.name);
+        return { path: relative(appDir, file), content: readFileSync(file, "utf8") };
+      }),
   ];
 }
 
